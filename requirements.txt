@@ -1,0 +1,4 @@
+mediapipe==0.10.35
+opencv-contrib-python==5.0.0.93
+Pillow==12.3.0
+pystray==0.19.5

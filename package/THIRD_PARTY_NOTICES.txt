@@ -1,0 +1,19 @@
+HandPilot third-party notices
+=============================
+
+This application includes or bundles the following open-source components:
+
+- MediaPipe 0.10.35 - Apache License 2.0
+- OpenCV / opencv-contrib-python 5.0.0.93 - Apache License 2.0
+- NumPy 2.5.1 - BSD-3-Clause and other compatible component licenses
+- Matplotlib 3.11.0 - PSF-based Matplotlib License
+- Pillow 12.3.0 - MIT-CMU
+- pystray 0.19.5 - LGPLv3
+- PyInstaller 6.21.0 bootloader - GPLv2-or-later with the PyInstaller
+  special exception for distributing bundled applications
+
+The bundled hand landmarker model is used with MediaPipe.
+
+Full license texts and source information are available from the respective
+upstream projects and installed package metadata. HandPilot itself does not
+claim ownership of these third-party components.
