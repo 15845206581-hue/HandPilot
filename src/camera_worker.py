@@ -4,10 +4,12 @@ import queue
 import threading
 import time
 import traceback
+from collections import deque
 from pathlib import Path
 from typing import Any
 
-from handpilot_config import log_path, resource_path
+from handpilot_config import VERSION, local_data_dir, log_path, resource_path
+from handpilot_diagnostics import AdaptiveCalibrationSession, LandmarkTraceBuffer
 from handpilot_engine import (
     BaseOptions,
     DeskHandMouse,
@@ -23,20 +25,28 @@ from handpilot_engine import (
 STATUS_CN = {
     "show desk hand": "等待手掌进入画面",
     "palm move": "正在控制光标",
+    "wrist rotate: cursor left": "手腕左转：光标向左",
+    "wrist rotate: cursor right": "手腕右转：光标向右",
     "finger press: cursor locked": "手指操作准备：光标已冻结",
     "index: left click": "左键点击",
+    "index: double click": "食指连按：双击",
+    "index: double click disabled": "食指连按：双击已关闭",
     "two fingers: right click": "双指轻点：右键点击",
-    "middle: double click": "双击",
+    "middle: no action": "中指单按：无动作",
     "two fingers: gesture cancelled": "双指手势已取消",
     "gesture cancelled: palm move": "已退出手势，恢复光标",
     "hand move: clicks suppressed": "整手移动：已暂停点击识别",
     "multi-finger motion: click suppressed": "多指共同移动：已取消点击",
     "fist: preparing scroll": "正在识别握拳",
+    "fist: action ready": "握拳已启用：上下滚动 / 左右切换桌面",
     "fist: scroll ready": "握拳滚轮已启用",
     "fist: scroll up": "握拳向上：向上滚动",
     "fist: scroll down": "握拳向下：向下滚动",
-    "fist: scroll ended": "手掌张开：恢复光标",
-    "four fingers: show desktop": "四指长按：已显示桌面",
+    "fist: desktop ready": "握拳横移：桌面切换准备",
+    "fist: show desktop": "握拳左滑：显示桌面",
+    "fist: restore windows": "握拳右滑：返回窗口",
+    "fist: desktop latched": "桌面操作已完成，张开手掌即可退出",
+    "fist: action ended": "手掌张开：恢复光标",
     "desk calibrated": "桌面校准完成",
     "recalibrating desk": "正在重新校准",
 }
@@ -109,6 +119,13 @@ class CameraWorker:
         self._thread: threading.Thread | None = None
         self._controller: DeskHandMouse | None = None
         self._running = False
+        self._calibration: AdaptiveCalibrationSession | None = None
+        self._trace_buffer = LandmarkTraceBuffer(
+            seconds=float(self.config.get("diagnostic_buffer_seconds", 8.0))
+        )
+        self._latency_samples: deque[float] = deque(maxlen=45)
+        self._current_inference_width = int(self.config.get("inference_width", 640))
+        self._last_width_adjusted_at = 0.0
 
     @property
     def running(self) -> bool:
@@ -136,6 +153,29 @@ class CameraWorker:
         controller = self._controller
         if controller is not None:
             controller.set_fist_scroll_sensitivity(sensitivity)
+
+    def update_live_settings(self, values: dict[str, Any]) -> None:
+        self.config.update(values)
+        controller = self._controller
+        if controller is not None:
+            controller.update_runtime_settings(values)
+
+    def start_adaptive_calibration(self) -> None:
+        self._calibration = AdaptiveCalibrationSession()
+        controller = self._controller
+        if controller is not None:
+            controller.reset()
+
+    def save_diagnostic_trace(self) -> None:
+        try:
+            path = self._trace_buffer.save(
+                local_data_dir() / "diagnostics",
+                version=VERSION,
+                config=self.config.copy(),
+            )
+            self._emit("trace_saved", str(path))
+        except Exception as exc:
+            self._emit("trace_error", str(exc))
 
     def _emit(self, kind: str, *payload: Any) -> None:
         item = (kind, *payload)
@@ -171,8 +211,12 @@ class CameraWorker:
             press_velocity_delta=float(c["press_velocity_delta"]),
             press_click_cooldown=float(c["press_click_cooldown"]),
             right_combo_window=float(c["right_combo_window"]),
+            index_retrigger_cooldown=float(c["index_retrigger_cooldown"]),
+            index_double_click_window=float(c["index_double_click_window"]),
             scroll_steps=int(c["scroll_steps"]),
             fist_scroll_sensitivity=float(c["fist_scroll_sensitivity"]),
+            desktop_swipe_distance_px=float(c["desktop_swipe_distance_px"]),
+            rotation_sensitivity=float(c["rotation_sensitivity"]),
             move_spread_open=float(c["move_spread_open"]),
             move_spread_close=float(c["move_spread_close"]),
             contact_gate=bool(c["contact_gate"]),
@@ -183,6 +227,11 @@ class CameraWorker:
             contact_flat_z_threshold=float(c["contact_flat_z_threshold"]),
             invert_y=bool(c["invert_y"]),
             logger=logger,
+            enable_left_click=bool(c["enable_left_click"]),
+            enable_double_click=bool(c["enable_double_click"]),
+            enable_right_click=bool(c["enable_right_click"]),
+            enable_fist_scroll=bool(c["enable_fist_scroll"]),
+            enable_show_desktop=bool(c["enable_show_desktop"]),
         )
 
     def _open_camera(self):
@@ -212,6 +261,7 @@ class CameraWorker:
         logger = build_logger(str(log_path()), True)
         cap = None
         frame_reader = None
+        result_queue: queue.Queue = queue.Queue(maxsize=1)
         try:
             model = resource_path("hand_landmarker.task")
             if not Path(model).exists():
@@ -227,37 +277,87 @@ class CameraWorker:
             self._controller = self._build_controller(logger)
             frame_reader = LatestFrameReader(cap)
             frame_reader.start()
+
+            def on_result(result, output_image, timestamp_ms: int) -> None:
+                try:
+                    rgb = output_image.numpy_view()
+                    preview_frame = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                    landmarks = None
+                    if result.hand_landmarks:
+                        hand = result.hand_landmarks[0]
+                        landmarks = normalized_landmarks(hand)
+                        if bool(self.config.get("show_landmarks", True)):
+                            draw_landmarks(preview_frame, hand)
+                    item = (int(timestamp_ms), preview_frame, landmarks)
+                    try:
+                        result_queue.put_nowait(item)
+                    except queue.Full:
+                        try:
+                            result_queue.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            result_queue.put_nowait(item)
+                        except queue.Full:
+                            pass
+                except Exception as exc:
+                    logger.exception("live stream callback failed")
+                    self._emit("error", str(exc), traceback.format_exc())
+                    self._stop_event.set()
+
             options = vision.HandLandmarkerOptions(
                 base_options=BaseOptions(model_asset_path=model),
-                running_mode=vision.RunningMode.VIDEO,
+                running_mode=vision.RunningMode.LIVE_STREAM,
                 num_hands=1,
                 min_hand_detection_confidence=0.68,
                 min_hand_presence_confidence=0.68,
                 min_tracking_confidence=0.68,
+                result_callback=on_result,
             )
 
             self._emit("started", camera_index)
             last_frame_at = time.monotonic()
+            last_preview_at = 0.0
             last_timestamp_ms = 0
             status = "show desk hand"
 
             with vision.HandLandmarker.create_from_options(options) as landmarker:
                 while not self._stop_event.is_set():
-                    frame = frame_reader.read()
-                    if frame is None:
+                    frame = frame_reader.read(timeout=0.02)
+                    if frame is not None:
+                        frame = cv2.flip(frame, 1)
+                        inference_frame = self._resize_for_inference(frame)
+                        rgb = cv2.cvtColor(inference_frame, cv2.COLOR_BGR2RGB)
+                        mp_image = mp.Image(
+                            image_format=mp.ImageFormat.SRGB,
+                            data=rgb,
+                        )
+                        timestamp_ms = max(
+                            last_timestamp_ms + 1,
+                            time.monotonic_ns() // 1_000_000,
+                        )
+                        last_timestamp_ms = timestamp_ms
+                        landmarker.detect_async(mp_image, timestamp_ms)
+
+                    latest_result = None
+                    try:
+                        while True:
+                            latest_result = result_queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                    if latest_result is None:
                         continue
 
-                    frame = cv2.flip(frame, 1)
-                    inference_frame = self._resize_for_inference(frame)
-                    rgb = cv2.cvtColor(inference_frame, cv2.COLOR_BGR2RGB)
-                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-                    timestamp_ms = max(last_timestamp_ms + 1, time.monotonic_ns() // 1_000_000)
-                    last_timestamp_ms = timestamp_ms
-                    result = landmarker.detect_for_video(mp_image, timestamp_ms)
-
+                    result_timestamp_ms, preview_frame, landmarks = latest_result
                     now = time.monotonic()
+                    latency_ms = max(
+                        0.0,
+                        now * 1000.0 - result_timestamp_ms,
+                    )
+                    self._latency_samples.append(latency_ms)
                     self._controller.add_frame_time(now - last_frame_at)
                     last_frame_at = now
+                    self._adapt_inference_width(now)
 
                     if self._reset_event.is_set():
                         self._reset_event.clear()
@@ -265,22 +365,60 @@ class CameraWorker:
                         self._controller.start_contact_calibration()
                         status = "recalibrating desk"
 
-                    if result.hand_landmarks:
-                        hand = result.hand_landmarks[0]
-                        status = self._controller.update(normalized_landmarks(hand))
-                        if bool(self.config["show_landmarks"]):
-                            draw_landmarks(frame, hand)
+                    calibration = self._calibration
+                    if calibration is not None:
+                        self._controller.reset()
+                        if landmarks is None:
+                            status = "智能校准：请把手掌放入画面"
+                        else:
+                            status, calibration_result = calibration.add(
+                                landmarks,
+                                self._controller.mouse.screen_w,
+                                self._controller.mouse.screen_h,
+                            )
+                            if calibration_result is not None:
+                                tuned = {
+                                    key: calibration_result[key]
+                                    for key in ("deadzone", "smoothing", "y_gain")
+                                }
+                                self.config.update(tuned)
+                                self._controller.update_runtime_settings(tuned)
+                                self._calibration = None
+                                self._emit(
+                                    "calibration_complete",
+                                    calibration_result,
+                                )
+                    elif landmarks is not None:
+                        status = self._controller.update(landmarks)
                     else:
                         self._controller.reset()
                         status = "show desk hand"
 
-                    self._draw_status(frame, status, self._controller.fps_label())
-                    self._emit(
-                        "frame",
-                        frame,
-                        translate_status(status),
-                        self._controller.fps_label(),
+                    self._trace_buffer.add(
+                        timestamp_ms=result_timestamp_ms,
+                        landmarks=landmarks,
+                        status=status,
+                        latency_ms=latency_ms,
                     )
+                    performance = self._performance_label()
+                    preview_interval = 1.0 / max(
+                        5,
+                        int(self.config.get("preview_fps", 15)),
+                    )
+                    if now - last_preview_at >= preview_interval:
+                        overlay_status = status if status.isascii() else "adaptive calibration"
+                        self._draw_status(
+                            preview_frame,
+                            overlay_status,
+                            performance,
+                        )
+                        self._emit(
+                            "frame",
+                            preview_frame,
+                            translate_status(status),
+                            performance,
+                        )
+                        last_preview_at = now
         except Exception as exc:
             logger.exception("camera worker failed")
             self._emit("error", str(exc), traceback.format_exc())
@@ -294,7 +432,7 @@ class CameraWorker:
             self._emit("stopped")
 
     def _resize_for_inference(self, frame):
-        target_width = max(0, int(self.config.get("inference_width", 640)))
+        target_width = max(0, int(self._current_inference_width))
         if target_width <= 0 or frame.shape[1] <= target_width:
             return frame
         scale = target_width / frame.shape[1]
@@ -304,6 +442,34 @@ class CameraWorker:
             (target_width, target_height),
             interpolation=cv2.INTER_AREA,
         )
+
+    def _performance_label(self) -> str:
+        fps = self._controller.fps_label() if self._controller else "FPS --"
+        if not self._latency_samples:
+            return fps
+        latency = sum(self._latency_samples) / len(self._latency_samples)
+        return f"{fps} · {latency:.0f} ms · {self._current_inference_width}px"
+
+    def _adapt_inference_width(self, now: float) -> None:
+        if not bool(self.config.get("adaptive_inference", True)):
+            return
+        if len(self._latency_samples) < 30 or now - self._last_width_adjusted_at < 2.5:
+            return
+        maximum = max(320, int(self.config.get("inference_width", 640)))
+        minimum = max(320, min(maximum, int(self.config.get("inference_min_width", 480))))
+        p95 = sorted(self._latency_samples)[
+            round((len(self._latency_samples) - 1) * 0.95)
+        ]
+        new_width = self._current_inference_width
+        if p95 > 78.0 and new_width > minimum:
+            new_width = max(minimum, new_width - 80)
+        elif p95 < 38.0 and new_width < maximum:
+            new_width = min(maximum, new_width + 80)
+        if new_width != self._current_inference_width:
+            self._current_inference_width = new_width
+            self._latency_samples.clear()
+            self._emit("inference_width", new_width)
+        self._last_width_adjusted_at = now
 
     @staticmethod
     def _draw_status(frame, status: str, fps: str) -> None:
@@ -320,7 +486,7 @@ class CameraWorker:
         )
         cv2.putText(
             frame,
-            f"{fps}   index: left   middle: double   2-finger tap: right",
+            f"{fps}   index: left / rapid double   2-finger tap: right",
             (24, 68),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.39,
@@ -329,7 +495,7 @@ class CameraWorker:
         )
         cv2.putText(
             frame,
-            "fist up/down: scroll   4-finger simultaneous hold: desktop",
+            "fist up/down: scroll   fist left/right: desktop/windows",
             (24, 92),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.42,

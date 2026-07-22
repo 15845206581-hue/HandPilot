@@ -8,16 +8,20 @@ from typing import Any
 
 APP_NAME = "HandPilot"
 DISPLAY_NAME = "HandPilot 桌面手势鼠标"
-VERSION = "1.8.0"
+VERSION = "2.0.0"
 STARTUP_VALUE_NAME = "HandPilot"
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "tuning_profile": 8,
+    "tuning_profile": 13,
     "camera": 1,
     "width": 960,
     "height": 540,
     "inference_width": 640,
+    "adaptive_inference": True,
+    "inference_min_width": 480,
+    "preview_fps": 15,
     "sensitivity": 3.0,
+    "rotation_sensitivity": 4.0,
     "y_gain": 2.20,
     "perspective_strength": 2.40,
     "perspective_max_gain": 3.00,
@@ -36,8 +40,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "press_velocity_delta": 0.008,
     "press_click_cooldown": 0.42,
     "right_combo_window": 0.12,
+    "index_retrigger_cooldown": 0.16,
+    "index_double_click_window": 0.46,
     "scroll_steps": 3,
     "fist_scroll_sensitivity": 5.0,
+    "desktop_swipe_distance_px": 78.0,
+    "enable_left_click": True,
+    "enable_double_click": True,
+    "enable_right_click": True,
+    "enable_fist_scroll": True,
+    "enable_show_desktop": True,
     "move_spread_open": 0.72,
     "move_spread_close": 0.52,
     "contact_gate": False,
@@ -51,6 +63,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_start_tracking": True,
     "minimize_to_tray": True,
     "start_minimized": False,
+    "global_hotkeys": True,
+    "command_hud_enabled": True,
+    "command_hud_always": False,
+    "diagnostic_buffer_seconds": 8.0,
 }
 
 
@@ -139,6 +155,53 @@ def load_config() -> dict[str, Any]:
                     "fist_scroll_sensitivity"
                 ]
                 config["tuning_profile"] = 8
+            if loaded_profile < 9:
+                config["adaptive_inference"] = DEFAULT_CONFIG[
+                    "adaptive_inference"
+                ]
+                config["inference_min_width"] = DEFAULT_CONFIG[
+                    "inference_min_width"
+                ]
+                config["preview_fps"] = DEFAULT_CONFIG["preview_fps"]
+                config["global_hotkeys"] = DEFAULT_CONFIG["global_hotkeys"]
+                config["diagnostic_buffer_seconds"] = DEFAULT_CONFIG[
+                    "diagnostic_buffer_seconds"
+                ]
+                for key in (
+                    "enable_left_click",
+                    "enable_double_click",
+                    "enable_right_click",
+                    "enable_fist_scroll",
+                    "enable_show_desktop",
+                ):
+                    config[key] = DEFAULT_CONFIG[key]
+                config["tuning_profile"] = 9
+            if loaded_profile < 10:
+                config["index_retrigger_cooldown"] = DEFAULT_CONFIG[
+                    "index_retrigger_cooldown"
+                ]
+                config["index_double_click_window"] = DEFAULT_CONFIG[
+                    "index_double_click_window"
+                ]
+                config["tuning_profile"] = 10
+            if loaded_profile < 11:
+                config["tuning_profile"] = 11
+            if loaded_profile < 12:
+                config["desktop_swipe_distance_px"] = DEFAULT_CONFIG[
+                    "desktop_swipe_distance_px"
+                ]
+                config["command_hud_enabled"] = DEFAULT_CONFIG[
+                    "command_hud_enabled"
+                ]
+                config["command_hud_always"] = DEFAULT_CONFIG[
+                    "command_hud_always"
+                ]
+                config["tuning_profile"] = 12
+            if loaded_profile < 13:
+                config["rotation_sensitivity"] = DEFAULT_CONFIG[
+                    "rotation_sensitivity"
+                ]
+                config["tuning_profile"] = 13
     except (OSError, ValueError, TypeError):
         pass
     return config
