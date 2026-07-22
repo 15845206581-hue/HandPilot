@@ -6,9 +6,9 @@ Designed for a hand resting on a desk:
   - Palm movement controls the cursor relatively, like a touchpad.
   - Index finger press sends left click.
   - Index + middle finger tap sends right click.
-  - Middle finger press sends double click.
+  - Two quick, separate index-finger presses form a double click.
   - A closed fist moving vertically scrolls.
-  - Four-finger hold shows the Windows desktop.
+  - A closed fist moving left shows the desktop; moving right restores windows.
   - Press r in the preview window to recalibrate the desk contact level.
   - Press q or Esc in the preview window to quit.
 """
@@ -62,7 +62,39 @@ class POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("union",)
+    _fields_ = [("type", ctypes.c_ulong), ("union", INPUTUNION)]
+
+
 class WinMouse:
+    INPUT_MOUSE = 0
+    INPUT_KEYBOARD = 1
     MOUSEEVENTF_LEFTDOWN = 0x0002
     MOUSEEVENTF_LEFTUP = 0x0004
     MOUSEEVENTF_RIGHTDOWN = 0x0008
@@ -70,12 +102,21 @@ class WinMouse:
     MOUSEEVENTF_WHEEL = 0x0800
     VK_LWIN = 0x5B
     VK_D = 0x44
+    VK_M = 0x4D
+    VK_SHIFT = 0x10
     KEYEVENTF_KEYUP = 0x0002
 
     def __init__(self) -> None:
         self.user32 = ctypes.windll.user32
-        self.screen_w = self.user32.GetSystemMetrics(0)
-        self.screen_h = self.user32.GetSystemMetrics(1)
+        self.screen_left = self.user32.GetSystemMetrics(76)
+        self.screen_top = self.user32.GetSystemMetrics(77)
+        self.screen_w = self.user32.GetSystemMetrics(78)
+        self.screen_h = self.user32.GetSystemMetrics(79)
+        if self.screen_w <= 0 or self.screen_h <= 0:
+            self.screen_left = 0
+            self.screen_top = 0
+            self.screen_w = self.user32.GetSystemMetrics(0)
+            self.screen_h = self.user32.GetSystemMetrics(1)
 
     def position(self) -> Tuple[int, int]:
         point = POINT()
@@ -85,14 +126,41 @@ class WinMouse:
     def move_to(self, x: float, y: float) -> None:
         self.user32.SetCursorPos(int(round(x)), int(round(y)))
 
+    def _send_mouse(self, flags: int, data: int = 0) -> None:
+        item = INPUT(
+            type=self.INPUT_MOUSE,
+            mi=MOUSEINPUT(
+                0,
+                0,
+                ctypes.c_ulong(int(data)).value,
+                flags,
+                0,
+                0,
+            ),
+        )
+        self.user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(INPUT))
+
+    def _send_key(self, virtual_key: int, *, key_up: bool = False) -> None:
+        item = INPUT(
+            type=self.INPUT_KEYBOARD,
+            ki=KEYBDINPUT(
+                virtual_key,
+                0,
+                self.KEYEVENTF_KEYUP if key_up else 0,
+                0,
+                0,
+            ),
+        )
+        self.user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(INPUT))
+
     def click(self, button: str) -> None:
         if button == "left":
             down, up = self.MOUSEEVENTF_LEFTDOWN, self.MOUSEEVENTF_LEFTUP
         else:
             down, up = self.MOUSEEVENTF_RIGHTDOWN, self.MOUSEEVENTF_RIGHTUP
-        self.user32.mouse_event(down, 0, 0, 0, 0)
+        self._send_mouse(down)
         time.sleep(0.012)
-        self.user32.mouse_event(up, 0, 0, 0, 0)
+        self._send_mouse(up)
 
     def double_click(self, button: str = "left") -> None:
         self.click(button)
@@ -100,13 +168,27 @@ class WinMouse:
         self.click(button)
 
     def scroll(self, steps: int) -> None:
-        self.user32.mouse_event(self.MOUSEEVENTF_WHEEL, 0, 0, int(steps) * 120, 0)
+        self._send_mouse(self.MOUSEEVENTF_WHEEL, int(steps) * 120)
 
     def show_desktop(self) -> None:
-        self.user32.keybd_event(self.VK_LWIN, 0, 0, 0)
-        self.user32.keybd_event(self.VK_D, 0, 0, 0)
-        self.user32.keybd_event(self.VK_D, 0, self.KEYEVENTF_KEYUP, 0)
-        self.user32.keybd_event(self.VK_LWIN, 0, self.KEYEVENTF_KEYUP, 0)
+        self._send_key(self.VK_LWIN)
+        self._send_key(self.VK_D)
+        self._send_key(self.VK_D, key_up=True)
+        self._send_key(self.VK_LWIN, key_up=True)
+
+    def minimize_all(self) -> None:
+        self._send_key(self.VK_LWIN)
+        self._send_key(self.VK_M)
+        self._send_key(self.VK_M, key_up=True)
+        self._send_key(self.VK_LWIN, key_up=True)
+
+    def restore_all(self) -> None:
+        self._send_key(self.VK_LWIN)
+        self._send_key(self.VK_SHIFT)
+        self._send_key(self.VK_M)
+        self._send_key(self.VK_M, key_up=True)
+        self._send_key(self.VK_SHIFT, key_up=True)
+        self._send_key(self.VK_LWIN, key_up=True)
 
 
 class TapDetector:
@@ -233,8 +315,6 @@ class PressPoseDetector:
 
 
 class DeskHandMouse:
-    DESKTOP_HOLD_TIME = 1.00
-    FOUR_FINGER_COMBO_WINDOW = 0.18
     TWO_FINGER_TAP_MAX_TIME = 0.65
     TWO_FINGER_SLIDE_CANCEL_THRESHOLD = 0.014
     FIST_ENTER_SCORE = 0.78
@@ -242,9 +322,18 @@ class DeskHandMouse:
     FIST_ENTER_FRAMES = 3
     FIST_EXIT_FRAMES = 2
     FIST_SCROLL_STEP_PX = 22.0
+    FIST_AXIS_INTENT_PX = 16.0
+    FIST_HORIZONTAL_DOMINANCE = 1.55
+    FIST_VERTICAL_DOMINANCE = 1.30
     GESTURE_CANCEL_PALM_PX = 70.0
     PALM_CORE_AGREEMENT_PX = 4.0
     CLICK_HAND_MOTION_FRAMES = 6
+    WRIST_ROTATION_DEADZONE_RAD = math.radians(1.8)
+    WRIST_ROTATION_MAX_AXIS_GAP_RAD = math.radians(2.4)
+    WRIST_ROTATION_FILTER_ALPHA = 0.32
+    WRIST_ROTATION_BASE_GAIN = 72.0
+    WRIST_ROTATION_MAX_STEP_PX = 24.0
+    WRIST_ROTATION_ASPECT = 16.0 / 9.0
     SINGLE_FINGER_OTHER_RATIO = 0.58
     SINGLE_FINGER_OTHER_FLOOR = 0.60
     WRIST = 0
@@ -283,8 +372,11 @@ class DeskHandMouse:
         press_velocity_delta: float,
         press_click_cooldown: float,
         right_combo_window: float,
+        index_retrigger_cooldown: float,
+        index_double_click_window: float,
         scroll_steps: int,
         fist_scroll_sensitivity: float,
+        desktop_swipe_distance_px: float,
         move_spread_open: float,
         move_spread_close: float,
         contact_gate: bool,
@@ -295,6 +387,12 @@ class DeskHandMouse:
         contact_flat_z_threshold: float,
         invert_y: bool,
         logger: logging.Logger,
+        enable_left_click: bool = True,
+        enable_double_click: bool = True,
+        enable_right_click: bool = True,
+        enable_fist_scroll: bool = True,
+        enable_show_desktop: bool = True,
+        rotation_sensitivity: float = 4.0,
     ) -> None:
         self.sensitivity = sensitivity
         self.y_gain = max(0.1, y_gain)
@@ -309,10 +407,26 @@ class DeskHandMouse:
         self.tap_motion_gate = tap_motion_gate
         self.press_click_cooldown = press_click_cooldown
         self.right_combo_window = right_combo_window
+        self.index_retrigger_cooldown = max(
+            0.10,
+            min(0.30, float(index_retrigger_cooldown)),
+        )
+        self.index_double_click_window = max(
+            0.22,
+            min(0.65, float(index_double_click_window)),
+        )
         self.scroll_steps = max(1, int(scroll_steps))
         self.fist_scroll_sensitivity = max(
             1.0,
             min(10.0, float(fist_scroll_sensitivity)),
+        )
+        self.desktop_swipe_distance_px = max(
+            45.0,
+            min(160.0, float(desktop_swipe_distance_px)),
+        )
+        self.rotation_sensitivity = max(
+            0.0,
+            min(10.0, float(rotation_sensitivity)),
         )
         self.move_spread_open = move_spread_open
         self.move_spread_close = move_spread_close
@@ -323,6 +437,11 @@ class DeskHandMouse:
         self.contact_finger_threshold = contact_finger_threshold
         self.contact_flat_z_threshold = contact_flat_z_threshold
         self.invert_y = invert_y
+        self.enable_left_click = bool(enable_left_click)
+        self.enable_double_click = bool(enable_double_click)
+        self.enable_right_click = bool(enable_right_click)
+        self.enable_fist_scroll = bool(enable_fist_scroll)
+        self.enable_show_desktop = bool(enable_show_desktop)
         self.logger = logger
         self.mouse = WinMouse()
         self.last_palm: Optional[Landmark] = None
@@ -330,6 +449,10 @@ class DeskHandMouse:
         self.last_palm_speed = 0.0
         self.last_motion_direction: Optional[Tuple[float, float]] = None
         self.motion_direction_streak = 0
+        self.filtered_palm_angle: Optional[float] = None
+        self.rotation_anchor_angle: Optional[float] = None
+        self.filtered_palm_cross_angle: Optional[float] = None
+        self.rotation_anchor_cross_angle: Optional[float] = None
         self.last_palm_core_points: Optional[tuple[Landmark, ...]] = None
         self.cursor_palm_core: Optional[Landmark] = None
         self.contact_baseline: Optional[ContactMetrics] = None
@@ -342,7 +465,7 @@ class DeskHandMouse:
             press_click_delta,
             press_release_delta,
             press_velocity_delta,
-            press_click_cooldown,
+            self.index_retrigger_cooldown,
         )
         self.middle_press = PressPoseDetector(
             press_click_delta,
@@ -370,18 +493,22 @@ class DeskHandMouse:
         self.pending_middle_strength = 0.0
         self.two_finger_started_at: Optional[float] = None
         self.two_finger_last_y: Optional[float] = None
-        self.four_finger_started_at: Optional[float] = None
-        self.four_finger_event_at: list[Optional[float]] = [None, None, None, None]
         self.gesture_lock_palm: Optional[Landmark] = None
         self.fist_active = False
         self.fist_enter_streak = 0
         self.fist_exit_streak = 0
         self.fist_last_palm_y: Optional[float] = None
         self.fist_scroll_accum_px = 0.0
+        self.fist_last_palm: Optional[Landmark] = None
+        self.fist_motion_accum_x = 0.0
+        self.fist_motion_accum_y = 0.0
+        self.fist_axis_mode: Optional[str] = None
+        self.fist_desktop_latched = False
         self.perspective_reference_scale: Optional[float] = None
         self.perspective_filtered_scale: Optional[float] = None
         self.last_perspective_gain = 1.0
         self.last_button_click_at = 0.0
+        self.last_index_click_at: Optional[float] = None
         self.click_palm_history: Deque[Landmark] = deque(
             maxlen=self.CLICK_HAND_MOTION_FRAMES
         )
@@ -415,7 +542,16 @@ class DeskHandMouse:
             self.logger.debug("gesture cancelled by palm movement")
             return "gesture cancelled: palm move"
 
-        fist_status = self._update_fist(lm, cursor_palm, perspective_gain)
+        fist_status = None
+        if self.enable_fist_scroll or self.enable_show_desktop:
+            fist_status = self._update_fist(
+                lm,
+                cursor_palm,
+                perspective_gain,
+                now=now,
+            )
+        elif self.fist_active or self.fist_enter_streak:
+            self.reset_fist_tracking()
         if fist_status is not None:
             self.reset_click_tracking()
             self.reset_cursor_motion()
@@ -432,6 +568,10 @@ class DeskHandMouse:
         if max(palm_motion, click_hand_motion) > self.tap_motion_gate:
             self.reset_click_tracking()
             self._move_from_palm(cursor_palm, perspective_gain)
+            self._move_from_wrist_rotation(
+                lm,
+                palm_motion_px=float("inf"),
+            )
             return "hand move: clicks suppressed"
 
         index_signal = self._finger_tap_signal(lm, self.INDEX_TIP, self.INDEX_PIP, self.INDEX_MCP)
@@ -461,9 +601,11 @@ class DeskHandMouse:
             return "finger press: cursor locked"
 
         self.gesture_lock_palm = None
-        self._move_from_palm(cursor_palm, perspective_gain)
-
-        return "palm move"
+        return self._move_from_hand(
+            lm,
+            cursor_palm,
+            perspective_gain,
+        )
 
     def add_frame_time(self, seconds: float) -> None:
         if seconds > 0:
@@ -490,6 +632,10 @@ class DeskHandMouse:
         self.last_palm_speed = 0.0
         self.last_motion_direction = None
         self.motion_direction_streak = 0
+        self.filtered_palm_angle = None
+        self.rotation_anchor_angle = None
+        self.filtered_palm_cross_angle = None
+        self.rotation_anchor_cross_angle = None
 
     def reset_palm_core_tracking(self) -> None:
         self.last_palm_core_points = None
@@ -509,9 +655,8 @@ class DeskHandMouse:
         self.pending_index_strength = 0.0
         self.pending_middle_strength = 0.0
         self._reset_two_finger_gesture()
-        self.four_finger_started_at = None
-        self.four_finger_event_at = [None, None, None, None]
         self.gesture_lock_palm = None
+        self.last_index_click_at = None
 
     def _click_in_progress(self) -> bool:
         return (
@@ -519,7 +664,6 @@ class DeskHandMouse:
             or self.pending_index_at is not None
             or self.pending_middle_at is not None
             or self.two_finger_started_at is not None
-            or self.four_finger_started_at is not None
             or self.index_press.intent_active
             or self.middle_press.intent_active
             or self.ring_press.intent_active
@@ -618,57 +762,28 @@ class DeskHandMouse:
     ) -> Optional[str]:
         index_event = self.index_press.update(index_signal, now)
         middle_event = self.middle_press.update(middle_signal, now)
-        ring_event = self.ring_press.update(ring_signal, now)
-        pinky_event = self.pinky_press.update(pinky_signal, now)
-        for event_index, event in enumerate(
-            (index_event, middle_event, ring_event, pinky_event)
-        ):
-            if event:
-                self.four_finger_event_at[event_index] = now
+        self.ring_press.update(ring_signal, now)
+        self.pinky_press.update(pinky_signal, now)
 
-        if now - self.last_button_click_at < self.press_click_cooldown:
-            self.pending_index_at = None
-            self.pending_middle_at = None
-            self._reset_two_finger_gesture()
-            self.four_finger_started_at = None
-            self.four_finger_event_at = [None, None, None, None]
-            return None
-
-        all_four_pressed = (
-            self.index_press.pressed
-            and self.middle_press.pressed
-            and self.ring_press.pressed
-            and self.pinky_press.pressed
+        index_double_candidate = (
+            self.last_index_click_at is not None
+            and now - self.last_index_click_at <= self.index_double_click_window
+            and (
+                index_event
+                or self.pending_index_at is not None
+                or self.index_press.pressed
+                or self.index_press.intent_active
+            )
+            and not middle_event
+            and not self.middle_press.pressed
         )
-        four_events_ready = all(
-            event_at is not None for event_at in self.four_finger_event_at
-        )
-        simultaneous_four_press = (
-            all_four_pressed
-            and four_events_ready
-            and max(self.four_finger_event_at) - min(self.four_finger_event_at)
-            <= self.FOUR_FINGER_COMBO_WINDOW
-        )
-        if simultaneous_four_press or (
-            self.four_finger_started_at is not None and all_four_pressed
+        if (
+            now - self.last_button_click_at < self.press_click_cooldown
+            and not index_double_candidate
         ):
             self.pending_index_at = None
             self.pending_middle_at = None
             self._reset_two_finger_gesture()
-            if self.four_finger_started_at is None:
-                self.four_finger_started_at = now
-            elif now - self.four_finger_started_at >= self.DESKTOP_HOLD_TIME:
-                self.mouse.show_desktop()
-                self.last_button_click_at = now
-                self._reset_press_detectors()
-                self.logger.debug("four-finger hold show desktop")
-                return "four fingers: show desktop"
-            return None
-
-        if self.four_finger_started_at is not None:
-            # A partial four-finger press must not fall through into a click
-            # when the user releases before the one-second desktop hold.
-            self._reset_press_detectors()
             return None
 
         if index_event:
@@ -709,9 +824,10 @@ class DeskHandMouse:
 
             duration = now - self.two_finger_started_at
             self._reset_primary_press_detectors()
-            if duration <= self.TWO_FINGER_TAP_MAX_TIME:
+            if duration <= self.TWO_FINGER_TAP_MAX_TIME and self.enable_right_click:
                 self.mouse.click("right")
                 self.last_button_click_at = now
+                self.last_index_click_at = None
                 self.logger.debug("two-finger tap right click")
                 return "two fingers: right click"
             return None
@@ -752,11 +868,33 @@ class DeskHandMouse:
                     "left click suppressed: index movement was not isolated"
                 )
                 return "multi-finger motion: click suppressed"
+            if not self.enable_left_click:
+                self.pending_index_at = None
+                self.pending_middle_at = None
+                self._reset_primary_press_detectors()
+                return None
+            double_click = (
+                self.last_index_click_at is not None
+                and now - self.last_index_click_at
+                <= self.index_double_click_window
+            )
+            if double_click and not self.enable_double_click:
+                self.last_button_click_at = now
+                self.last_index_click_at = None
+                self.pending_index_at = None
+                self.pending_middle_at = None
+                self._reset_primary_press_detectors()
+                self.logger.debug("rapid index second press suppressed")
+                return "index: double click disabled"
             self.mouse.click("left")
             self.last_button_click_at = now
+            self.last_index_click_at = None if double_click else now
             self.pending_index_at = None
             self.pending_middle_at = None
             self._reset_primary_press_detectors()
+            if double_click:
+                self.logger.debug("rapid index double click")
+                return "index: double click"
             self.logger.debug("strict index left click")
             return "index: left click"
 
@@ -773,13 +911,11 @@ class DeskHandMouse:
                     "double click suppressed: middle movement was not isolated"
                 )
                 return "multi-finger motion: click suppressed"
-            self.mouse.double_click("left")
-            self.last_button_click_at = now
             self.pending_index_at = None
             self.pending_middle_at = None
             self._reset_primary_press_detectors()
-            self.logger.debug("strict middle double click")
-            return "middle: double click"
+            self.logger.debug("middle-only press ignored")
+            return "middle: no action"
 
         return None
 
@@ -850,7 +986,11 @@ class DeskHandMouse:
         lm: list[Landmark],
         palm: Landmark,
         perspective_gain: float,
+        *,
+        now: Optional[float] = None,
     ) -> Optional[str]:
+        if now is None:
+            now = time.monotonic()
         fist_score, curled_fingers = self._fist_metrics(lm)
         fist_candidate = (
             curled_fingers >= 4 and fist_score <= self.FIST_ENTER_SCORE
@@ -867,12 +1007,17 @@ class DeskHandMouse:
             self.fist_exit_streak = 0
             self.fist_last_palm_y = palm[1]
             self.fist_scroll_accum_px = 0.0
+            self.fist_last_palm = palm
+            self.fist_motion_accum_x = 0.0
+            self.fist_motion_accum_y = 0.0
+            self.fist_axis_mode = None
+            self.fist_desktop_latched = False
             self.logger.debug(
-                "fist scroll entered score=%.3f curled=%d",
+                "fist action entered score=%.3f curled=%d",
                 fist_score,
                 curled_fingers,
             )
-            return "fist: scroll ready"
+            return "fist: action ready"
 
         opening = (
             curled_fingers <= 1 or fist_score >= self.FIST_EXIT_SCORE
@@ -881,14 +1026,91 @@ class DeskHandMouse:
             self.fist_exit_streak += 1
             self.fist_last_palm_y = palm[1]
             self.fist_scroll_accum_px = 0.0
+            self.fist_last_palm = palm
             if self.fist_exit_streak >= self.FIST_EXIT_FRAMES:
                 self.reset_fist_tracking()
-                self.logger.debug("fist scroll ended by open hand")
-                return "fist: scroll ended"
-            return "fist: scroll ready"
+                self.logger.debug("fist action ended by open hand")
+                return "fist: action ended"
+            return "fist: action ready"
 
         self.fist_exit_streak = 0
-        return self._update_fist_scroll(palm, perspective_gain)
+        return self._update_fist_motion(palm, perspective_gain)
+
+    def _update_fist_motion(
+        self,
+        palm: Landmark,
+        perspective_gain: float,
+    ) -> str:
+        """Lock a fist to one axis: vertical scroll or horizontal desktop."""
+        if self.fist_last_palm is None:
+            self.fist_last_palm = palm
+            self.fist_last_palm_y = palm[1]
+            return "fist: action ready"
+
+        delta_x = (
+            (palm[0] - self.fist_last_palm[0])
+            * self.mouse.screen_w
+            * math.sqrt(max(1.0, perspective_gain))
+        )
+        delta_y = (
+            (palm[1] - self.fist_last_palm[1])
+            * self.mouse.screen_h
+            * self.y_gain
+            * perspective_gain
+        )
+        self.fist_last_palm = palm
+        self.fist_last_palm_y = palm[1]
+
+        if self.fist_desktop_latched:
+            return "fist: desktop latched"
+
+        self.fist_motion_accum_x += delta_x
+        self.fist_motion_accum_y += delta_y
+        previous_axis = self.fist_axis_mode
+        if self.fist_axis_mode is None:
+            horizontal_intent = (
+                self.enable_show_desktop
+                and abs(self.fist_motion_accum_x) >= self.FIST_AXIS_INTENT_PX
+                and abs(self.fist_motion_accum_x)
+                >= abs(self.fist_motion_accum_y) * self.FIST_HORIZONTAL_DOMINANCE
+            )
+            vertical_intent = (
+                self.enable_fist_scroll
+                and abs(self.fist_motion_accum_y) >= self.FIST_AXIS_INTENT_PX
+                and abs(self.fist_motion_accum_y)
+                >= abs(self.fist_motion_accum_x) * self.FIST_VERTICAL_DOMINANCE
+            )
+            if horizontal_intent:
+                self.fist_axis_mode = "horizontal"
+                self.logger.debug("fist axis locked horizontal")
+            elif vertical_intent:
+                self.fist_axis_mode = "vertical"
+                self.fist_scroll_accum_px = self.fist_motion_accum_y
+                self.logger.debug("fist axis locked vertical")
+            else:
+                return "fist: action ready"
+
+        if self.fist_axis_mode == "vertical":
+            if previous_axis == "vertical":
+                self.fist_scroll_accum_px += delta_y
+            return self._emit_fist_scroll()
+
+        distance = abs(self.fist_motion_accum_x)
+        if distance < self.desktop_swipe_distance_px:
+            return "fist: desktop ready"
+        if self.fist_motion_accum_x < 0.0:
+            self.mouse.minimize_all()
+            status = "fist: show desktop"
+        else:
+            self.mouse.restore_all()
+            status = "fist: restore windows"
+        self.fist_desktop_latched = True
+        self.logger.debug(
+            "fist horizontal desktop triggered direction=%s distance=%.1f",
+            "left" if self.fist_motion_accum_x < 0.0 else "right",
+            distance,
+        )
+        return status
 
     def _update_fist_scroll(
         self,
@@ -907,6 +1129,9 @@ class DeskHandMouse:
         )
         self.fist_last_palm_y = palm[1]
         self.fist_scroll_accum_px += delta_px
+        return self._emit_fist_scroll()
+
+    def _emit_fist_scroll(self) -> str:
         trigger_px = self._fist_scroll_trigger_px()
         if abs(self.fist_scroll_accum_px) < trigger_px:
             return "fist: scroll ready"
@@ -923,6 +1148,81 @@ class DeskHandMouse:
 
     def set_fist_scroll_sensitivity(self, value: float) -> None:
         self.fist_scroll_sensitivity = max(1.0, min(10.0, float(value)))
+
+    def update_runtime_settings(self, values: dict[str, object]) -> None:
+        """Apply safe UI tuning changes without restarting the camera."""
+        float_settings = {
+            "sensitivity": (0.1, 20.0),
+            "y_gain": (0.1, 5.0),
+            "perspective_strength": (0.0, 5.0),
+            "perspective_max_gain": (1.0, 5.0),
+            "smoothing": (0.0, 0.95),
+            "deadzone": (0.0, 20.0),
+            "max_step": (10.0, 500.0),
+            "accel_gain": (0.0, 3.0),
+            "accel_max_multiplier": (1.0, 5.0),
+            "right_combo_window": (0.05, 0.50),
+            "index_double_click_window": (0.22, 0.65),
+            "index_retrigger_cooldown": (0.10, 0.30),
+            "desktop_swipe_distance_px": (45.0, 160.0),
+            "rotation_sensitivity": (0.0, 10.0),
+        }
+        for key, (minimum, maximum) in float_settings.items():
+            if key in values:
+                setattr(
+                    self,
+                    key,
+                    max(minimum, min(maximum, float(values[key]))),
+                )
+        if "scroll_steps" in values:
+            self.scroll_steps = max(1, min(20, int(values["scroll_steps"])))
+        if "fist_scroll_sensitivity" in values:
+            self.set_fist_scroll_sensitivity(
+                float(values["fist_scroll_sensitivity"])
+            )
+        for key in (
+            "enable_left_click",
+            "enable_double_click",
+            "enable_right_click",
+            "enable_fist_scroll",
+            "enable_show_desktop",
+            "contact_gate",
+            "invert_y",
+        ):
+            if key in values:
+                setattr(self, key, bool(values[key]))
+
+        threshold_changed = False
+        for detector in self._press_detectors():
+            if "press_click_delta" in values:
+                detector.press_delta = max(0.005, float(values["press_click_delta"]))
+                threshold_changed = True
+            if "press_velocity_delta" in values:
+                detector.velocity_delta = max(
+                    0.002,
+                    float(values["press_velocity_delta"]),
+                )
+                threshold_changed = True
+        click_timing_changed = any(
+            key in values
+            for key in (
+                "index_retrigger_cooldown",
+                "index_double_click_window",
+            )
+        )
+        if click_timing_changed:
+            self.index_press.cooldown = self.index_retrigger_cooldown
+        if threshold_changed or click_timing_changed:
+            self.reset_click_tracking()
+        if any(
+            key in values
+            for key in (
+                "desktop_swipe_distance_px",
+                "enable_show_desktop",
+                "enable_fist_scroll",
+            )
+        ):
+            self.reset_fist_tracking()
 
     def _fist_scroll_trigger_px(self) -> float:
         return max(
@@ -941,6 +1241,11 @@ class DeskHandMouse:
         self.fist_exit_streak = 0
         self.fist_last_palm_y = None
         self.fist_scroll_accum_px = 0.0
+        self.fist_last_palm = None
+        self.fist_motion_accum_x = 0.0
+        self.fist_motion_accum_y = 0.0
+        self.fist_axis_mode = None
+        self.fist_desktop_latched = False
 
     def _fist_metrics(self, lm: list[Landmark]) -> tuple[float, int]:
         ratios = []
@@ -1028,8 +1333,6 @@ class DeskHandMouse:
         self.pending_index_strength = 0.0
         self.pending_middle_strength = 0.0
         self._reset_two_finger_gesture()
-        self.four_finger_started_at = None
-        self.four_finger_event_at = [None, None, None, None]
 
     def _reset_primary_press_detectors(self) -> None:
         self.index_press.reset()
@@ -1041,8 +1344,6 @@ class DeskHandMouse:
         self.pending_index_strength = 0.0
         self.pending_middle_strength = 0.0
         self._reset_two_finger_gesture()
-        self.four_finger_event_at[0] = None
-        self.four_finger_event_at[1] = None
 
     def _contact_metrics(self, lm: list[Landmark], palm: Landmark) -> ContactMetrics:
         palm_width = self._distance(lm[self.INDEX_MCP], lm[self.PINKY_MCP])
@@ -1170,11 +1471,167 @@ class DeskHandMouse:
             dy *= scale
 
         cur_x, cur_y = self.mouse.position()
+        screen_left = int(getattr(self.mouse, "screen_left", 0))
+        screen_top = int(getattr(self.mouse, "screen_top", 0))
+        screen_right = screen_left + self.mouse.screen_w - 1
+        screen_bottom = screen_top + self.mouse.screen_h - 1
         self.mouse.move_to(
-            max(0, min(self.mouse.screen_w - 1, cur_x + dx)),
-            max(0, min(self.mouse.screen_h - 1, cur_y + dy)),
+            max(screen_left, min(screen_right, cur_x + dx)),
+            max(screen_top, min(screen_bottom, cur_y + dy)),
         )
         return magnitude
+
+    def _move_from_hand(
+        self,
+        lm: list[Landmark],
+        palm: Landmark,
+        perspective_gain: float = 1.0,
+    ) -> str:
+        """Move from palm translation, with quiet-palm wrist rotation as X trim."""
+        palm_motion = self._preview_palm_motion(palm, perspective_gain)
+        self._move_from_palm(palm, perspective_gain)
+        rotation_dx = self._move_from_wrist_rotation(
+            lm,
+            palm_motion_px=palm_motion,
+        )
+        if rotation_dx > 0.0:
+            return "wrist rotate: cursor right"
+        if rotation_dx < 0.0:
+            return "wrist rotate: cursor left"
+        return "palm move"
+
+    @staticmethod
+    def _wrapped_angle_delta(current: float, previous: float) -> float:
+        return math.atan2(
+            math.sin(current - previous),
+            math.cos(current - previous),
+        )
+
+    def _palm_heading(self, lm: list[Landmark]) -> float:
+        """Return the stable wrist-to-MCP-row angle in camera coordinates."""
+        mcp_ids = (
+            self.INDEX_MCP,
+            self.MIDDLE_MCP,
+            self.RING_MCP,
+            self.PINKY_MCP,
+        )
+        mcp_x = sum(lm[index][0] for index in mcp_ids) / len(mcp_ids)
+        mcp_y = sum(lm[index][1] for index in mcp_ids) / len(mcp_ids)
+        wrist_x, wrist_y, _wrist_z = lm[self.WRIST]
+        return math.atan2(
+            mcp_y - wrist_y,
+            (mcp_x - wrist_x) * self.WRIST_ROTATION_ASPECT,
+        )
+
+    def _palm_cross_heading(self, lm: list[Landmark]) -> float:
+        """Return the independent index-to-pinky palm-row angle."""
+        index_x, index_y, _index_z = lm[self.INDEX_MCP]
+        pinky_x, pinky_y, _pinky_z = lm[self.PINKY_MCP]
+        return math.atan2(
+            pinky_y - index_y,
+            (pinky_x - index_x) * self.WRIST_ROTATION_ASPECT,
+        )
+
+    def _move_from_wrist_rotation(
+        self,
+        lm: list[Landmark],
+        *,
+        palm_motion_px: float,
+    ) -> float:
+        """Convert in-place wrist rotation into guarded horizontal movement."""
+        raw_angle = self._palm_heading(lm)
+        raw_cross_angle = self._palm_cross_heading(lm)
+        if (
+            self.filtered_palm_angle is None
+            or self.filtered_palm_cross_angle is None
+        ):
+            self.filtered_palm_angle = raw_angle
+            self.rotation_anchor_angle = raw_angle
+            self.filtered_palm_cross_angle = raw_cross_angle
+            self.rotation_anchor_cross_angle = raw_cross_angle
+            return 0.0
+
+        angle_error = self._wrapped_angle_delta(
+            raw_angle,
+            self.filtered_palm_angle,
+        )
+        self.filtered_palm_angle += (
+            angle_error * self.WRIST_ROTATION_FILTER_ALPHA
+        )
+        cross_angle_error = self._wrapped_angle_delta(
+            raw_cross_angle,
+            self.filtered_palm_cross_angle,
+        )
+        self.filtered_palm_cross_angle += (
+            cross_angle_error * self.WRIST_ROTATION_FILTER_ALPHA
+        )
+
+        quiet_palm_gate = max(2.5, self.deadzone)
+        if (
+            self.rotation_sensitivity <= 0.0
+            or palm_motion_px > quiet_palm_gate
+        ):
+            self.rotation_anchor_angle = self.filtered_palm_angle
+            self.rotation_anchor_cross_angle = self.filtered_palm_cross_angle
+            return 0.0
+
+        anchor = self.rotation_anchor_angle
+        cross_anchor = self.rotation_anchor_cross_angle
+        if anchor is None or cross_anchor is None:
+            self.rotation_anchor_angle = self.filtered_palm_angle
+            self.rotation_anchor_cross_angle = self.filtered_palm_cross_angle
+            return 0.0
+        longitudinal_delta = self._wrapped_angle_delta(
+            self.filtered_palm_angle,
+            anchor,
+        )
+        cross_delta = self._wrapped_angle_delta(
+            self.filtered_palm_cross_angle,
+            cross_anchor,
+        )
+
+        # A rigid wrist rotation turns both the palm's longitudinal axis and
+        # the MCP row by the same angle. Finger articulation and detector
+        # wobble usually distort only one axis (or move them oppositely), so
+        # reject those frames before they can become cursor drift.
+        same_direction = longitudinal_delta * cross_delta > 0.0
+        axis_gap = abs(longitudinal_delta - cross_delta)
+        if not same_direction or axis_gap > self.WRIST_ROTATION_MAX_AXIS_GAP_RAD:
+            if max(abs(longitudinal_delta), abs(cross_delta)) > (
+                self.WRIST_ROTATION_DEADZONE_RAD
+            ):
+                self.rotation_anchor_angle = self.filtered_palm_angle
+                self.rotation_anchor_cross_angle = self.filtered_palm_cross_angle
+            return 0.0
+
+        delta = (longitudinal_delta + cross_delta) / 2.0
+        if abs(delta) <= self.WRIST_ROTATION_DEADZONE_RAD:
+            return 0.0
+
+        direction = 1.0 if delta > 0.0 else -1.0
+        effective_delta = delta - direction * self.WRIST_ROTATION_DEADZONE_RAD
+        dx = effective_delta * self.WRIST_ROTATION_BASE_GAIN * self.rotation_sensitivity
+        dx = max(
+            -self.WRIST_ROTATION_MAX_STEP_PX,
+            min(self.WRIST_ROTATION_MAX_STEP_PX, dx),
+        )
+
+        # Retain a small angular dead band after every emitted step. It absorbs
+        # landmark jitter without making a deliberate reversal feel sticky.
+        consumed_angle = dx / (
+            self.WRIST_ROTATION_BASE_GAIN * self.rotation_sensitivity
+        )
+        self.rotation_anchor_angle += consumed_angle
+        self.rotation_anchor_cross_angle += consumed_angle
+
+        cur_x, cur_y = self.mouse.position()
+        screen_left = int(getattr(self.mouse, "screen_left", 0))
+        screen_right = screen_left + self.mouse.screen_w - 1
+        self.mouse.move_to(
+            max(screen_left, min(screen_right, cur_x + dx)),
+            cur_y,
+        )
+        return dx
 
     def _preview_palm_motion(
         self,
@@ -1306,7 +1763,24 @@ class DeskHandMouse:
             min(wrist_motion, mcp_motion) >= 2.0
             and direction_agreement >= 0.55
         )
-        if (
+        opposing_rotation = (
+            min(wrist_motion, mcp_motion) >= 1.0
+            and direction_agreement <= -0.10
+        )
+        if opposing_rotation:
+            # When the hand pivots around its center, the wrist and MCP row
+            # travel in opposite directions. Their full five-point centroid
+            # remains the correct cursor anchor and must not create a phantom
+            # palm translation.
+            previous_anchor = tuple(
+                sum(point[axis] for point in previous) / len(previous)
+                for axis in range(3)
+            )
+            consensus = tuple(
+                raw_anchor[axis] - previous_anchor[axis]
+                for axis in range(3)
+            )
+        elif (
             disagreement_px <= self.PALM_CORE_AGREEMENT_PX
             or same_translation
         ):
@@ -1359,6 +1833,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--width", type=int, default=960)
     parser.add_argument("--height", type=int, default=540)
     parser.add_argument("--sensitivity", type=float, default=3.0)
+    parser.add_argument("--rotation-sensitivity", type=float, default=4.0)
     parser.add_argument("--y-gain", type=float, default=2.20)
     parser.add_argument("--perspective-strength", type=float, default=2.40)
     parser.add_argument("--perspective-max-gain", type=float, default=3.00)
@@ -1377,8 +1852,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--press-velocity-delta", type=float, default=0.008)
     parser.add_argument("--press-click-cooldown", type=float, default=0.42)
     parser.add_argument("--right-combo-window", type=float, default=0.12)
+    parser.add_argument("--index-retrigger-cooldown", type=float, default=0.16)
+    parser.add_argument("--index-double-click-window", type=float, default=0.46)
     parser.add_argument("--scroll-steps", type=int, default=3)
     parser.add_argument("--fist-scroll-sensitivity", type=float, default=5.0)
+    parser.add_argument("--desktop-swipe-distance-px", type=float, default=78.0)
     parser.add_argument("--move-spread-open", type=float, default=0.72)
     parser.add_argument("--move-spread-close", type=float, default=0.52)
     parser.add_argument("--disable-contact-gate", action="store_true")
@@ -1413,8 +1891,8 @@ def draw_overlay(frame, landmarks, status: str, fps: str) -> None:
     cv2.rectangle(frame, (8, 8), (620, 124), (0, 0, 0), -1)
     cv2.putText(frame, status, (18, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (0, 255, 180), 2)
     cv2.putText(frame, fps, (18, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (230, 230, 230), 1)
-    cv2.putText(frame, "palm move | index left | middle double | two-finger tap right", (18, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 180), 2)
-    cv2.putText(frame, "fist move up/down scroll | four-finger hold desktop", (18, 114), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (0, 220, 255), 1)
+    cv2.putText(frame, "palm move | index left / rapid double | two-finger tap right", (18, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 180), 2)
+    cv2.putText(frame, "fist up/down: scroll | fist left/right: desktop/windows", (18, 114), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (0, 220, 255), 1)
 
 
 def main() -> int:
@@ -1426,6 +1904,7 @@ def main() -> int:
     logger = build_logger(args.log_file, args.verbose)
     controller = DeskHandMouse(
         sensitivity=args.sensitivity,
+        rotation_sensitivity=args.rotation_sensitivity,
         y_gain=args.y_gain,
         perspective_strength=args.perspective_strength,
         perspective_max_gain=args.perspective_max_gain,
@@ -1444,8 +1923,11 @@ def main() -> int:
         press_velocity_delta=args.press_velocity_delta,
         press_click_cooldown=args.press_click_cooldown,
         right_combo_window=args.right_combo_window,
+        index_retrigger_cooldown=args.index_retrigger_cooldown,
+        index_double_click_window=args.index_double_click_window,
         scroll_steps=args.scroll_steps,
         fist_scroll_sensitivity=args.fist_scroll_sensitivity,
+        desktop_swipe_distance_px=args.desktop_swipe_distance_px,
         move_spread_open=args.move_spread_open,
         move_spread_close=args.move_spread_close,
         contact_gate=not args.disable_contact_gate,

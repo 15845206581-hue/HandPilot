@@ -34,7 +34,7 @@ class ConfigMigrationTests(unittest.TestCase):
             "accel_max_multiplier",
         ):
             self.assertEqual(config[key], DEFAULT_CONFIG[key])
-        self.assertEqual(config["tuning_profile"], 8)
+            self.assertEqual(config["tuning_profile"], 13)
         self.assertEqual(config["y_gain"], DEFAULT_CONFIG["y_gain"])
         self.assertEqual(config["scroll_steps"], DEFAULT_CONFIG["scroll_steps"])
 
@@ -64,7 +64,7 @@ class ConfigMigrationTests(unittest.TestCase):
             "accel_max_multiplier",
         ):
             self.assertEqual(config[key], DEFAULT_CONFIG[key])
-        self.assertEqual(config["tuning_profile"], 8)
+            self.assertEqual(config["tuning_profile"], 13)
 
     def test_v1_3_profile_gains_oblique_compensation_and_scroll_defaults(self) -> None:
         old = {
@@ -78,7 +78,7 @@ class ConfigMigrationTests(unittest.TestCase):
             path.write_text(json.dumps(old), encoding="utf-8")
             with patch("handpilot_config.config_path", return_value=path):
                 config = load_config()
-        self.assertEqual(config["tuning_profile"], 8)
+            self.assertEqual(config["tuning_profile"], 13)
         self.assertEqual(config["y_gain"], 2.20)
         self.assertEqual(config["scroll_steps"], 3)
 
@@ -95,7 +95,7 @@ class ConfigMigrationTests(unittest.TestCase):
             path.write_text(json.dumps(old), encoding="utf-8")
             with patch("handpilot_config.config_path", return_value=path):
                 config = load_config()
-        self.assertEqual(config["tuning_profile"], 8)
+            self.assertEqual(config["tuning_profile"], 13)
         self.assertEqual(config["sensitivity"], 3.7)
         self.assertEqual(config["y_gain"], 2.45)
         self.assertEqual(config["smoothing"], 0.81)
@@ -113,7 +113,7 @@ class ConfigMigrationTests(unittest.TestCase):
             path.write_text(json.dumps(old), encoding="utf-8")
             with patch("handpilot_config.config_path", return_value=path):
                 config = load_config()
-        self.assertEqual(config["tuning_profile"], 8)
+            self.assertEqual(config["tuning_profile"], 13)
         self.assertEqual(config["sensitivity"], 3.6)
         self.assertEqual(config["y_gain"], 2.35)
         self.assertEqual(config["scroll_steps"], 4)
@@ -139,7 +139,7 @@ class ConfigMigrationTests(unittest.TestCase):
             path.write_text(json.dumps(old), encoding="utf-8")
             with patch("handpilot_config.config_path", return_value=path):
                 config = load_config()
-        self.assertEqual(config["tuning_profile"], 8)
+            self.assertEqual(config["tuning_profile"], 13)
         self.assertEqual(config["sensitivity"], 3.8)
         self.assertEqual(config["y_gain"], 2.55)
         self.assertEqual(config["perspective_strength"], 2.1)
@@ -156,12 +156,93 @@ class ConfigMigrationTests(unittest.TestCase):
             path.write_text(json.dumps(old), encoding="utf-8")
             with patch("handpilot_config.config_path", return_value=path):
                 config = load_config()
-        self.assertEqual(config["tuning_profile"], 8)
+            self.assertEqual(config["tuning_profile"], 13)
         self.assertEqual(config["sensitivity"], 3.4)
         self.assertEqual(config["scroll_steps"], 4)
         self.assertEqual(
             config["fist_scroll_sensitivity"],
             DEFAULT_CONFIG["fist_scroll_sensitivity"],
+        )
+
+    def test_v1_9_profile_gains_index_double_click_timing(self) -> None:
+        old = {
+            "tuning_profile": 9,
+            "sensitivity": 3.6,
+            "enable_double_click": False,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps(old), encoding="utf-8")
+            with patch("handpilot_config.config_path", return_value=path):
+                config = load_config()
+        self.assertEqual(config["tuning_profile"], 13)
+        self.assertEqual(config["sensitivity"], 3.6)
+        self.assertFalse(config["enable_double_click"])
+        self.assertEqual(
+            config["index_retrigger_cooldown"],
+            DEFAULT_CONFIG["index_retrigger_cooldown"],
+        )
+        self.assertEqual(
+            config["index_double_click_window"],
+            DEFAULT_CONFIG["index_double_click_window"],
+        )
+
+    def test_v1_10_profile_gains_four_finger_swipe_and_hud_defaults(self) -> None:
+        old = {
+            "tuning_profile": 10,
+            "fist_scroll_sensitivity": 7.5,
+            "enable_show_desktop": False,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps(old), encoding="utf-8")
+            with patch("handpilot_config.config_path", return_value=path):
+                config = load_config()
+        self.assertEqual(config["tuning_profile"], 13)
+        self.assertEqual(config["fist_scroll_sensitivity"], 7.5)
+        self.assertFalse(config["enable_show_desktop"])
+        self.assertEqual(
+            config["desktop_swipe_distance_px"],
+            DEFAULT_CONFIG["desktop_swipe_distance_px"],
+        )
+        self.assertTrue(config["command_hud_enabled"])
+        self.assertFalse(config["command_hud_always"])
+
+    def test_v1_11_profile_replaces_fist_desktop_with_swipe_and_hud(self) -> None:
+        old = {
+            "tuning_profile": 11,
+            "fist_desktop_hold_time": 1.20,
+            "fist_desktop_move_tolerance_px": 18.0,
+            "enable_show_desktop": True,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps(old), encoding="utf-8")
+            with patch("handpilot_config.config_path", return_value=path):
+                config = load_config()
+        self.assertEqual(config["tuning_profile"], 13)
+        self.assertEqual(
+            config["desktop_swipe_distance_px"],
+            DEFAULT_CONFIG["desktop_swipe_distance_px"],
+        )
+        self.assertTrue(config["command_hud_enabled"])
+        self.assertFalse(config["command_hud_always"])
+
+    def test_v1_12_profile_gains_wrist_rotation_sensitivity(self) -> None:
+        old = {
+            "tuning_profile": 12,
+            "sensitivity": 3.7,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps(old), encoding="utf-8")
+            with patch("handpilot_config.config_path", return_value=path):
+                config = load_config()
+        self.assertEqual(config["tuning_profile"], 13)
+        self.assertEqual(config["sensitivity"], 3.7)
+        self.assertEqual(
+            config["rotation_sensitivity"],
+            DEFAULT_CONFIG["rotation_sensitivity"],
         )
 
     def test_custom_sensitivity_is_preserved_during_migration(self) -> None:

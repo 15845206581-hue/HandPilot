@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -21,6 +22,14 @@ def hand_pose(*, fist: bool = False, dy: float = 0.0) -> list[tuple[float, float
         hand[pip] = (x, 0.51 if fist else 0.44, -0.01)
         hand[tip] = (x + 0.01, 0.59 if fist else 0.27, -0.02)
     return [(x, y + dy, z) for x, y, z in hand]
+
+
+def four_finger_swipe(dy: float) -> list[tuple[float, float, float]]:
+    hand = hand_pose(fist=False)
+    for tip in (8, 12, 16, 20):
+        x, y, z = hand[tip]
+        hand[tip] = (x, y + dy, z)
+    return hand
 
 
 class FakeMouse:
@@ -46,6 +55,12 @@ class FakeMouse:
 
     def show_desktop(self) -> None:
         self.actions.append(("show_desktop", "desktop"))
+
+    def minimize_all(self) -> None:
+        self.actions.append(("minimize_all", "desktop"))
+
+    def restore_all(self) -> None:
+        self.actions.append(("restore_all", "windows"))
 
 
 def make_controller() -> tuple[DeskHandMouse, FakeMouse]:
@@ -74,8 +89,11 @@ def make_controller() -> tuple[DeskHandMouse, FakeMouse]:
             press_velocity_delta=0.008,
             press_click_cooldown=0.42,
             right_combo_window=0.12,
+            index_retrigger_cooldown=0.16,
+            index_double_click_window=0.46,
             scroll_steps=3,
             fist_scroll_sensitivity=5.0,
+            desktop_swipe_distance_px=78.0,
             move_spread_open=0.72,
             move_spread_close=0.52,
             contact_gate=False,
@@ -91,6 +109,35 @@ def make_controller() -> tuple[DeskHandMouse, FakeMouse]:
 
 
 class ClickGestureTests(unittest.TestCase):
+    def test_runtime_settings_are_clamped_and_gestures_can_be_disabled(self) -> None:
+        controller, _mouse = make_controller()
+
+        controller.update_runtime_settings(
+            {
+                "sensitivity": 99.0,
+                "y_gain": 0.0,
+                "scroll_steps": 99,
+                "fist_scroll_sensitivity": -1.0,
+                "desktop_swipe_distance_px": 999.0,
+                "enable_left_click": False,
+                "enable_double_click": False,
+                "enable_right_click": False,
+                "enable_fist_scroll": False,
+                "enable_show_desktop": False,
+            }
+        )
+
+        self.assertEqual(controller.sensitivity, 20.0)
+        self.assertEqual(controller.y_gain, 0.1)
+        self.assertEqual(controller.scroll_steps, 20)
+        self.assertEqual(controller.fist_scroll_sensitivity, 1.0)
+        self.assertEqual(controller.desktop_swipe_distance_px, 160.0)
+        self.assertFalse(controller.enable_left_click)
+        self.assertFalse(controller.enable_double_click)
+        self.assertFalse(controller.enable_right_click)
+        self.assertFalse(controller.enable_fist_scroll)
+        self.assertFalse(controller.enable_show_desktop)
+
     def test_index_press_sends_single_left_click(self) -> None:
         controller, mouse = make_controller()
         start = 100.0
@@ -100,14 +147,54 @@ class ClickGestureTests(unittest.TestCase):
         self.assertEqual(status, "index: left click")
         self.assertEqual(mouse.actions, [("click", "left")])
 
-    def test_middle_press_sends_double_click(self) -> None:
+    def test_middle_press_alone_is_ignored(self) -> None:
         controller, mouse = make_controller()
         start = 100.0
         self.assertIsNone(controller._update_clicks(0.0, 0.0, 0.0, 0.0, start))
         self.assertIsNone(controller._update_clicks(0.0, 0.03, 0.0, 0.0, start + 0.10))
         status = controller._update_clicks(0.0, 0.03, 0.0, 0.0, start + 0.23)
-        self.assertEqual(status, "middle: double click")
-        self.assertEqual(mouse.actions, [("double", "left")])
+        self.assertEqual(status, "middle: no action")
+        self.assertEqual(mouse.actions, [])
+
+    def test_two_quick_index_presses_form_double_click(self) -> None:
+        controller, mouse = make_controller()
+        start = 100.0
+        self.assertIsNone(controller._update_clicks(0.0, 0.0, 0.0, 0.0, start))
+        self.assertIsNone(controller._update_clicks(0.03, 0.0, 0.0, 0.0, start + 0.10))
+        self.assertEqual(
+            controller._update_clicks(0.03, 0.0, 0.0, 0.0, start + 0.23),
+            "index: left click",
+        )
+        self.assertIsNone(controller._update_clicks(0.0, 0.0, 0.0, 0.0, start + 0.30))
+        self.assertIsNone(controller._update_clicks(0.03, 0.0, 0.0, 0.0, start + 0.50))
+        status = controller._update_clicks(0.03, 0.0, 0.0, 0.0, start + 0.63)
+        self.assertEqual(status, "index: double click")
+        self.assertEqual(mouse.actions, [("click", "left"), ("click", "left")])
+
+    def test_slow_index_presses_remain_two_single_clicks(self) -> None:
+        controller, mouse = make_controller()
+        start = 100.0
+        controller._update_clicks(0.0, 0.0, 0.0, 0.0, start)
+        controller._update_clicks(0.03, 0.0, 0.0, 0.0, start + 0.10)
+        controller._update_clicks(0.03, 0.0, 0.0, 0.0, start + 0.23)
+        controller._update_clicks(0.0, 0.0, 0.0, 0.0, start + 0.50)
+        controller._update_clicks(0.03, 0.0, 0.0, 0.0, start + 0.80)
+        status = controller._update_clicks(0.03, 0.0, 0.0, 0.0, start + 0.93)
+        self.assertEqual(status, "index: left click")
+        self.assertEqual(mouse.actions, [("click", "left"), ("click", "left")])
+
+    def test_disabled_double_click_suppresses_second_rapid_index_press(self) -> None:
+        controller, mouse = make_controller()
+        controller.enable_double_click = False
+        start = 100.0
+        controller._update_clicks(0.0, 0.0, 0.0, 0.0, start)
+        controller._update_clicks(0.03, 0.0, 0.0, 0.0, start + 0.10)
+        controller._update_clicks(0.03, 0.0, 0.0, 0.0, start + 0.23)
+        controller._update_clicks(0.0, 0.0, 0.0, 0.0, start + 0.30)
+        controller._update_clicks(0.03, 0.0, 0.0, 0.0, start + 0.50)
+        status = controller._update_clicks(0.03, 0.0, 0.0, 0.0, start + 0.63)
+        self.assertEqual(status, "index: double click disabled")
+        self.assertEqual(mouse.actions, [("click", "left")])
 
     def test_index_press_allows_small_natural_middle_finger_coupling(self) -> None:
         controller, mouse = make_controller()
@@ -190,15 +277,16 @@ class ClickGestureTests(unittest.TestCase):
         controller, mouse = make_controller()
         closed = hand_pose(fist=True)
         palm = controller._palm_anchor(closed)
-        self.assertEqual(controller._update_fist(closed, palm, 1.0), "fist: preparing scroll")
-        self.assertEqual(controller._update_fist(closed, palm, 1.0), "fist: preparing scroll")
-        self.assertEqual(controller._update_fist(closed, palm, 1.0), "fist: scroll ready")
+        self.assertEqual(controller._update_fist(closed, palm, 1.0, now=1.00), "fist: preparing scroll")
+        self.assertEqual(controller._update_fist(closed, palm, 1.0, now=1.03), "fist: preparing scroll")
+        self.assertEqual(controller._update_fist(closed, palm, 1.0, now=1.06), "fist: action ready")
 
         raised = hand_pose(fist=True, dy=-0.03)
         status = controller._update_fist(
             raised,
             controller._palm_anchor(raised),
             1.0,
+            now=1.10,
         )
         self.assertEqual(status, "fist: scroll up")
 
@@ -207,23 +295,100 @@ class ClickGestureTests(unittest.TestCase):
             lowered,
             controller._palm_anchor(lowered),
             1.0,
+            now=1.14,
         )
         self.assertEqual(status, "fist: scroll down")
 
         opened = hand_pose(fist=False, dy=0.03)
         self.assertEqual(
             controller._update_fist(opened, controller._palm_anchor(opened), 1.0),
-            "fist: scroll ready",
+            "fist: action ready",
         )
         self.assertEqual(
             controller._update_fist(opened, controller._palm_anchor(opened), 1.0),
-            "fist: scroll ended",
+            "fist: action ended",
         )
         self.assertFalse(controller.fist_active)
         self.assertEqual(
             mouse.actions,
             [("scroll", "3"), ("scroll", "-6")],
         )
+
+    def test_stationary_fist_only_scrolls_and_never_toggles_desktop(self) -> None:
+        controller, mouse = make_controller()
+        closed = hand_pose(fist=True)
+        palm = controller._palm_anchor(closed)
+
+        statuses = [
+            controller._update_fist(closed, palm, 1.0, now=now)
+            for now in (10.00, 10.03, 10.06, 11.10)
+        ]
+        self.assertEqual(statuses[-1], "fist: action ready")
+        self.assertFalse(any(action[0] in {"minimize_all", "restore_all"} for action in mouse.actions))
+
+    def test_fist_horizontal_left_shows_desktop_and_right_restores(self) -> None:
+        controller, mouse = make_controller()
+        closed = hand_pose(fist=True)
+        palm = controller._palm_anchor(closed)
+        for now in (1.00, 1.03, 1.06):
+            controller._update_fist(closed, palm, 1.0, now=now)
+        left = [(x - 0.05, y, z) for x, y, z in closed]
+        self.assertEqual(
+            controller._update_fist(left, controller._palm_anchor(left), 1.0),
+            "fist: show desktop",
+        )
+        self.assertEqual(
+            controller._update_fist(left, controller._palm_anchor(left), 1.0),
+            "fist: desktop latched",
+        )
+
+        controller.reset_fist_tracking()
+        for now in (2.00, 2.03, 2.06):
+            controller._update_fist(closed, palm, 1.0, now=now)
+        right = [(x + 0.05, y, z) for x, y, z in closed]
+        self.assertEqual(
+            controller._update_fist(right, controller._palm_anchor(right), 1.0),
+            "fist: restore windows",
+        )
+        self.assertEqual(
+            mouse.actions,
+            [("minimize_all", "desktop"), ("restore_all", "windows")],
+        )
+
+    def test_vertical_fist_axis_lock_never_switches_to_desktop(self) -> None:
+        controller, mouse = make_controller()
+        closed = hand_pose(fist=True)
+        palm = controller._palm_anchor(closed)
+        for now in (1.00, 1.03, 1.06):
+            controller._update_fist(closed, palm, 1.0, now=now)
+        raised = [(x, y - 0.03, z) for x, y, z in closed]
+        controller._update_fist(raised, controller._palm_anchor(raised), 1.0)
+        diagonal = [(x - 0.10, y - 0.03, z) for x, y, z in closed]
+        controller._update_fist(diagonal, controller._palm_anchor(diagonal), 1.0)
+        self.assertEqual(controller.fist_axis_mode, "vertical")
+        self.assertFalse(any(action[0] in {"minimize_all", "restore_all"} for action in mouse.actions))
+
+    def test_horizontal_fist_axis_lock_never_switches_to_scroll(self) -> None:
+        controller, mouse = make_controller()
+        closed = hand_pose(fist=True)
+        palm = controller._palm_anchor(closed)
+        for now in (1.00, 1.03, 1.06):
+            controller._update_fist(closed, palm, 1.0, now=now)
+        left = [(x - 0.02, y, z) for x, y, z in closed]
+        controller._update_fist(left, controller._palm_anchor(left), 1.0)
+        diagonal = [(x - 0.02, y - 0.10, z) for x, y, z in closed]
+        controller._update_fist(diagonal, controller._palm_anchor(diagonal), 1.0)
+        self.assertEqual(controller.fist_axis_mode, "horizontal")
+        self.assertFalse(any(action[0] == "scroll" for action in mouse.actions))
+
+    def test_full_update_no_longer_routes_four_finger_swipe_to_desktop(self) -> None:
+        controller, mouse = make_controller()
+        open_hand = hand_pose(fist=False)
+        controller.update(open_hand)
+        controller.update(four_finger_swipe(0.025))
+        controller.update(four_finger_swipe(0.050))
+        controller.update(four_finger_swipe(0.075))
+        self.assertFalse(any(action[0] in {"minimize_all", "restore_all"} for action in mouse.actions))
 
     def test_farther_smaller_palm_receives_perspective_gain(self) -> None:
         controller, _mouse = make_controller()
@@ -291,6 +456,36 @@ class ClickGestureTests(unittest.TestCase):
         self.assertAlmostEqual(translated[0] - initial[0], 0.02, places=6)
         self.assertAlmostEqual(translated[1] - initial[1], -0.01, places=6)
 
+    def test_in_place_wrist_rotation_keeps_cursor_palm_core_fixed(self) -> None:
+        controller, _mouse = make_controller()
+        base = hand_pose()
+        initial = controller._cursor_palm_anchor(base)
+        center_x, center_y, _center_z = controller._palm_anchor(base)
+        angle = math.radians(8.0)
+        cosine = math.cos(angle)
+        sine = math.sin(angle)
+        aspect = controller.WRIST_ROTATION_ASPECT
+        rotated = []
+        for x, y, z in base:
+            local_x = (x - center_x) * aspect
+            local_y = y - center_y
+            rotated.append(
+                (
+                    center_x + (local_x * cosine - local_y * sine) / aspect,
+                    center_y + local_x * sine + local_y * cosine,
+                    z,
+                )
+            )
+        stabilized = controller._cursor_palm_anchor(rotated)
+        self.assertLess(
+            abs(stabilized[0] - initial[0]) * controller.mouse.screen_w,
+            0.1,
+        )
+        self.assertLess(
+            abs(stabilized[1] - initial[1]) * controller.mouse.screen_h,
+            0.1,
+        )
+
     def test_two_finger_hold_without_tap_or_slide_cancels(self) -> None:
         controller, mouse = make_controller()
         start = 100.0
@@ -319,24 +514,19 @@ class ClickGestureTests(unittest.TestCase):
         self.assertIsNone(controller._update_clicks(0.0, 0.0, 0.0, 0.03, start + 1.30))
         self.assertEqual(mouse.actions, [])
 
-    def test_four_finger_hold_shows_desktop(self) -> None:
+    def test_four_finger_click_path_no_longer_owns_desktop(self) -> None:
         controller, mouse = make_controller()
         start = 100.0
-        self.assertIsNone(controller._update_clicks(0.0, 0.0, 0.0, 0.0, start))
-        self.assertIsNone(
-            controller._update_clicks(0.03, 0.03, 0.03, 0.03, start + 0.10)
-        )
-        status = controller._update_clicks(0.03, 0.03, 0.03, 0.03, start + 1.15)
-        self.assertEqual(status, "four fingers: show desktop")
-        self.assertEqual(mouse.actions, [("show_desktop", "desktop")])
+        controller._update_clicks(0.0, 0.0, 0.0, 0.0, start)
+        controller._update_clicks(0.03, 0.03, 0.03, 0.03, start + 0.10)
+        controller._update_clicks(0.03, 0.03, 0.03, 0.03, start + 1.15)
+        self.assertFalse(any(action[0] == "show_desktop" for action in mouse.actions))
 
     def test_brief_four_finger_press_does_not_show_desktop_or_click(self) -> None:
         controller, mouse = make_controller()
         start = 100.0
         self.assertIsNone(controller._update_clicks(0.0, 0.0, 0.0, 0.0, start))
-        self.assertIsNone(
-            controller._update_clicks(0.03, 0.03, 0.03, 0.03, start + 0.10)
-        )
+        controller._update_clicks(0.03, 0.03, 0.03, 0.03, start + 0.10)
         self.assertIsNone(
             controller._update_clicks(0.0, 0.0, 0.0, 0.0, start + 0.20)
         )

@@ -11,6 +11,7 @@ from simulate_virtual_hand import (
     perspective_depth_scenario,
     stationary_scenario,
     whole_hand_click_suppression_scenario,
+    wrist_rotation_scenario,
 )
 
 
@@ -50,7 +51,7 @@ class VirtualHandRegressionTests(unittest.TestCase):
     def test_clicks_hold_position_and_keep_distinct_actions(self) -> None:
         expected = {
             "left": [("click", "left")],
-            "double": [("double", "left")],
+            "double": [("click", "left"), ("click", "left")],
             "right": [("click", "right")],
         }
         for index, kind in enumerate(expected):
@@ -77,9 +78,9 @@ class VirtualHandRegressionTests(unittest.TestCase):
             result["statuses"],
             [
                 "fist: scroll up",
-                "fist: scroll ended",
+                "fist: action ended",
                 "two fingers: right click",
-                "four fingers: show desktop",
+                "fist: show desktop",
             ],
         )
         self.assertEqual(
@@ -87,7 +88,7 @@ class VirtualHandRegressionTests(unittest.TestCase):
             [
                 ("scroll", 3),
                 ("click", "right"),
-                ("show_desktop", "desktop"),
+                ("minimize_all", "desktop"),
             ],
         )
 
@@ -116,6 +117,16 @@ class VirtualHandRegressionTests(unittest.TestCase):
         self.assertEqual(result["false_actions"], 0)
         self.assertGreater(result["suppressed_frames"], 0)
         self.assertGreater(result["cursor_delta_px"], 5.0)
+
+    def test_quiet_palm_wrist_rotation_moves_cursor_horizontally(self) -> None:
+        clockwise = wrist_rotation_scenario(12.0, **STABLE_PROFILE)
+        counterclockwise = wrist_rotation_scenario(-12.0, **STABLE_PROFILE)
+        self.assertGreater(clockwise["cursor_dx_px"], 35.0)
+        self.assertLess(counterclockwise["cursor_dx_px"], -35.0)
+        self.assertGreater(clockwise["rotation_frames"], 5)
+        self.assertGreater(counterclockwise["rotation_frames"], 5)
+        self.assertEqual(clockwise["false_actions"], 0)
+        self.assertEqual(counterclockwise["false_actions"], 0)
 
 
 if __name__ == "__main__":

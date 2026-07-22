@@ -81,6 +81,12 @@ class SimulatedMouse:
     def show_desktop(self) -> None:
         self.actions.append(("show_desktop", "desktop", self.x, self.y))
 
+    def minimize_all(self) -> None:
+        self.actions.append(("minimize_all", "desktop", self.x, self.y))
+
+    def restore_all(self) -> None:
+        self.actions.append(("restore_all", "windows", self.x, self.y))
+
 
 class HandNoise:
     def __init__(self, sigma: float, seed: int) -> None:
@@ -110,6 +116,28 @@ def shifted_hand(dx: float = 0.0, dy: float = 0.0) -> list[Landmark]:
     return [(x + dx, y + dy, z) for x, y, z in BASE_HAND]
 
 
+def rotated_hand(degrees: float) -> list[Landmark]:
+    ids = (0, 5, 9, 13, 17)
+    center_x = sum(BASE_HAND[index][0] for index in ids) / len(ids)
+    center_y = sum(BASE_HAND[index][1] for index in ids) / len(ids)
+    angle = math.radians(degrees)
+    cosine = math.cos(angle)
+    sine = math.sin(angle)
+    aspect = DeskHandMouse.WRIST_ROTATION_ASPECT
+    hand = []
+    for x, y, z in BASE_HAND:
+        local_x = (x - center_x) * aspect
+        local_y = y - center_y
+        hand.append(
+            (
+                center_x + (local_x * cosine - local_y * sine) / aspect,
+                center_y + local_x * sine + local_y * cosine,
+                z,
+            )
+        )
+    return hand
+
+
 def pressed_hand(*fingers: str, amount: float) -> list[Landmark]:
     hand = list(BASE_HAND)
     tips = {"index": 8, "middle": 12, "ring": 16, "pinky": 20}
@@ -127,6 +155,14 @@ def fist_hand(dy: float = 0.0) -> list[Landmark]:
         hand[pip] = (mcp_x, mcp_y - 0.055, mcp_z - 0.012)
         hand[tip] = (mcp_x + 0.010, mcp_y + 0.010, mcp_z - 0.020)
     return [(x, y + dy, z) for x, y, z in hand]
+
+
+def four_finger_swipe_hand(dy: float) -> list[Landmark]:
+    hand = list(BASE_HAND)
+    for tip in (8, 12, 16, 20):
+        x, y, z = hand[tip]
+        hand[tip] = (x, y + dy, z)
+    return hand
 
 
 def scaled_hand(scale: float, dx: float = 0.0, dy: float = 0.0) -> list[Landmark]:
@@ -167,8 +203,11 @@ def make_controller(mouse: SimulatedMouse, **overrides) -> DeskHandMouse:
         "press_velocity_delta": 0.008,
         "press_click_cooldown": 0.42,
         "right_combo_window": 0.12,
+        "index_retrigger_cooldown": 0.16,
+        "index_double_click_window": 0.46,
         "scroll_steps": 3,
         "fist_scroll_sensitivity": 5.0,
+        "desktop_swipe_distance_px": 78.0,
         "move_spread_open": 0.72,
         "move_spread_close": 0.52,
         "contact_gate": False,
@@ -309,18 +348,21 @@ def click_scenario(kind: str, sigma: float, seed: int, **settings) -> dict:
         before = (mouse.x, mouse.y)
         fingers = {
             "left": ("index",),
-            "double": ("middle",),
+            "double": ("index",),
             "right": ("index", "middle"),
         }[kind]
-        for amount in (0.006, 0.013, 0.023, 0.032):
-            status = feed(controller, clock, noise, pressed_hand(*fingers, amount=amount))
-            status_counts[status] = status_counts.get(status, 0) + 1
-        for _ in range(6):
-            status = feed(controller, clock, noise, pressed_hand(*fingers, amount=0.032))
-            status_counts[status] = status_counts.get(status, 0) + 1
-        for amount in (0.020, 0.008, 0.0):
-            status = feed(controller, clock, noise, pressed_hand(*fingers, amount=amount))
-            status_counts[status] = status_counts.get(status, 0) + 1
+        press_count = 2 if kind == "double" else 1
+        hold_frames = 2 if kind == "double" else 6
+        for _press_index in range(press_count):
+            for amount in (0.006, 0.013, 0.023, 0.032):
+                status = feed(controller, clock, noise, pressed_hand(*fingers, amount=amount))
+                status_counts[status] = status_counts.get(status, 0) + 1
+            for _ in range(hold_frames):
+                status = feed(controller, clock, noise, pressed_hand(*fingers, amount=0.032))
+                status_counts[status] = status_counts.get(status, 0) + 1
+            for amount in (0.020, 0.008, 0.0):
+                status = feed(controller, clock, noise, pressed_hand(*fingers, amount=amount))
+                status_counts[status] = status_counts.get(status, 0) + 1
         for _ in range(5):
             status = feed(controller, clock, noise, BASE_HAND)
             status_counts[status] = status_counts.get(status, 0) + 1
@@ -336,7 +378,7 @@ def click_scenario(kind: str, sigma: float, seed: int, **settings) -> dict:
 
 
 def ergonomic_gesture_scenario(**settings) -> dict:
-    """Exercise fist scrolling, open-hand exit, right click, and desktop hold."""
+    """Exercise axis-locked fist actions, open-hand exit, and right click."""
     mouse = SimulatedMouse()
     controller = make_controller(mouse, **settings)
 
@@ -368,10 +410,22 @@ def ergonomic_gesture_scenario(**settings) -> dict:
         0.0, 0.0, 0.0, 0.0, 101.22, two_finger_y=0.50
     )
 
-    controller._update_clicks(0.0, 0.0, 0.0, 0.0, 102.00, two_finger_y=0.50)
-    controller._update_clicks(0.03, 0.03, 0.03, 0.03, 102.10, two_finger_y=0.50)
-    desktop_status = controller._update_clicks(
-        0.03, 0.03, 0.03, 0.03, 103.15, two_finger_y=0.50
+    desktop_fist = fist_hand(dy=fist_dy)
+    desktop_palm = controller._palm_anchor(desktop_fist)
+    controller._update_fist(desktop_fist, desktop_palm, 1.0)
+    controller._update_fist(desktop_fist, desktop_palm, 1.0)
+    controller._update_fist(desktop_fist, desktop_palm, 1.0)
+    desktop_dx = -(
+        controller.desktop_swipe_distance_px * 1.10
+    ) / mouse.screen_w
+    desktop_left = [
+        (x + desktop_dx, y, z)
+        for x, y, z in desktop_fist
+    ]
+    desktop_status = controller._update_fist(
+        desktop_left,
+        controller._palm_anchor(desktop_left),
+        1.0,
     )
 
     return {
@@ -498,6 +552,30 @@ def whole_hand_click_suppression_scenario(**settings) -> dict:
         "false_actions": len(mouse.actions) - start_actions,
         "suppressed_frames": statuses.get("hand move: clicks suppressed", 0),
         "statuses": statuses,
+    }
+
+
+def wrist_rotation_scenario(degrees: float, **settings) -> dict:
+    mouse = SimulatedMouse()
+    clock = SimulationClock()
+    controller = make_controller(mouse, **settings)
+    with patch("handpilot_engine.time.monotonic", side_effect=clock.monotonic):
+        for _ in range(20):
+            controller.update(BASE_HAND)
+            clock.tick()
+        start_x = mouse.x
+        statuses = []
+        for frame in range(1, 25):
+            statuses.append(
+                controller.update(rotated_hand(degrees * frame / 24.0))
+            )
+            clock.tick()
+    return {
+        "cursor_dx_px": round(mouse.x - start_x, 2),
+        "rotation_frames": sum(
+            status.startswith("wrist rotate") for status in statuses
+        ),
+        "false_actions": len(mouse.actions),
     }
 
 
