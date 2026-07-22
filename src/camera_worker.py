@@ -49,6 +49,10 @@ STATUS_CN = {
     "fist: action ended": "手掌张开：恢复光标",
     "desk calibrated": "桌面校准完成",
     "recalibrating desk": "正在重新校准",
+    "lift candidate: cursor paused": "检测到抬手趋势：光标暂时冻结",
+    "hand lifted: reposition": "手已抬起：可以重新放置",
+    "hand placing: hold still": "正在落桌：请短暂保持稳定",
+    "hand replaced: cursor reset": "重新放置完成：光标已无跳变接续",
 }
 
 
@@ -120,6 +124,9 @@ class CameraWorker:
         self._controller: DeskHandMouse | None = None
         self._running = False
         self._calibration: AdaptiveCalibrationSession | None = None
+        self._calibration_lock = threading.RLock()
+        self._last_calibration_emit = 0.0
+        self._last_calibration_signature: tuple[Any, ...] | None = None
         self._trace_buffer = LandmarkTraceBuffer(
             seconds=float(self.config.get("diagnostic_buffer_seconds", 8.0))
         )
@@ -161,10 +168,82 @@ class CameraWorker:
             controller.update_runtime_settings(values)
 
     def start_adaptive_calibration(self) -> None:
-        self._calibration = AdaptiveCalibrationSession()
+        with self._calibration_lock:
+            self._calibration = AdaptiveCalibrationSession()
+            self._last_calibration_emit = 0.0
+            self._last_calibration_signature = None
+            progress = self._calibration.progress()
         controller = self._controller
         if controller is not None:
             controller.reset()
+        self._emit("calibration_progress", progress)
+
+    def advance_adaptive_calibration(self) -> None:
+        result = None
+        with self._calibration_lock:
+            calibration = self._calibration
+            if calibration is None:
+                return
+            controller = self._controller
+            screen_width = controller.mouse.screen_w if controller else 1920
+            screen_height = controller.mouse.screen_h if controller else 1080
+            advanced, result = calibration.advance_stage(
+                screen_width,
+                screen_height,
+            )
+            progress = calibration.progress()
+            if result is not None:
+                self._calibration = None
+            self._last_calibration_signature = None
+        if result is not None:
+            self._apply_calibration_result(result)
+        else:
+            self._emit("calibration_progress", progress)
+            if not advanced:
+                self._emit("calibration_waiting", progress["feedback"])
+
+    def cancel_adaptive_calibration(self) -> None:
+        with self._calibration_lock:
+            cancelled = self._calibration is not None
+            self._calibration = None
+            self._last_calibration_signature = None
+        controller = self._controller
+        if controller is not None:
+            controller.reset()
+        if cancelled:
+            self._emit("calibration_cancelled")
+
+    def _apply_calibration_result(self, calibration_result: dict[str, Any]) -> None:
+        tuned = {
+            key: calibration_result[key]
+            for key in ("deadzone", "smoothing", "y_gain")
+        }
+        tuned["lift_profile"] = calibration_result["lift_profile"]
+        tuned["contact_gate"] = bool(calibration_result["lift_ready"])
+        self.config.update(tuned)
+        controller = self._controller
+        if controller is not None:
+            controller.update_runtime_settings(tuned)
+        self._emit("calibration_complete", calibration_result)
+
+    def _maybe_emit_calibration_progress(
+        self,
+        progress: dict[str, Any],
+        now: float,
+    ) -> None:
+        signature = (
+            progress["stage"],
+            progress["progress"],
+            progress["ready"],
+            progress["feedback"],
+        )
+        if (
+            signature != self._last_calibration_signature
+            or now - self._last_calibration_emit >= 0.18
+        ):
+            self._last_calibration_signature = signature
+            self._last_calibration_emit = now
+            self._emit("calibration_progress", progress)
 
     def save_diagnostic_trace(self) -> None:
         try:
@@ -232,6 +311,7 @@ class CameraWorker:
             enable_right_click=bool(c["enable_right_click"]),
             enable_fist_scroll=bool(c["enable_fist_scroll"]),
             enable_show_desktop=bool(c["enable_show_desktop"]),
+            lift_profile=c.get("lift_profile", {}),
         )
 
     def _open_camera(self):
@@ -365,29 +445,26 @@ class CameraWorker:
                         self._controller.start_contact_calibration()
                         status = "recalibrating desk"
 
-                    calibration = self._calibration
-                    if calibration is not None:
-                        self._controller.reset()
-                        if landmarks is None:
-                            status = "智能校准：请把手掌放入画面"
-                        else:
-                            status, calibration_result = calibration.add(
-                                landmarks,
-                                self._controller.mouse.screen_w,
-                                self._controller.mouse.screen_h,
-                            )
-                            if calibration_result is not None:
-                                tuned = {
-                                    key: calibration_result[key]
-                                    for key in ("deadzone", "smoothing", "y_gain")
-                                }
-                                self.config.update(tuned)
-                                self._controller.update_runtime_settings(tuned)
-                                self._calibration = None
-                                self._emit(
-                                    "calibration_complete",
-                                    calibration_result,
+                    with self._calibration_lock:
+                        calibration = self._calibration
+                        if calibration is not None:
+                            self._controller.reset()
+                            if landmarks is None:
+                                status = "个性化校准：请把手掌放入画面"
+                                progress = calibration.progress()
+                                progress["feedback"] = "请把手掌完整放入摄像头画面"
+                            else:
+                                status, _ = calibration.add(
+                                    landmarks,
+                                    self._controller.mouse.screen_w,
+                                    self._controller.mouse.screen_h,
                                 )
+                                progress = calibration.progress()
+                        else:
+                            progress = None
+                    if calibration is not None:
+                        assert progress is not None
+                        self._maybe_emit_calibration_progress(progress, now)
                     elif landmarks is not None:
                         status = self._controller.update(landmarks)
                     else:

@@ -26,6 +26,8 @@ from collections import deque
 from logging.handlers import RotatingFileHandler
 from typing import Deque, Optional, Tuple
 
+from handpilot_contact import LiftRepositionGate
+
 os.environ.setdefault("GLOG_minloglevel", "2")
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
@@ -46,7 +48,6 @@ except ImportError as exc:
 
 
 Landmark = Tuple[float, float, float]
-ContactMetrics = Tuple[float, float, float, float]
 WINDOW_NAME = "Desk Hand Mouse - Q/Esc to quit"
 HAND_CONNECTIONS = (
     (0, 1), (1, 2), (2, 3), (3, 4),
@@ -393,6 +394,7 @@ class DeskHandMouse:
         enable_fist_scroll: bool = True,
         enable_show_desktop: bool = True,
         rotation_sensitivity: float = 4.0,
+        lift_profile: Optional[dict[str, object]] = None,
     ) -> None:
         self.sensitivity = sensitivity
         self.y_gain = max(0.1, y_gain)
@@ -444,6 +446,12 @@ class DeskHandMouse:
         self.enable_show_desktop = bool(enable_show_desktop)
         self.logger = logger
         self.mouse = WinMouse()
+        self.lift_gate = LiftRepositionGate(
+            enabled=contact_gate,
+            profile=lift_profile or {},
+            screen_width=self.mouse.screen_w,
+            screen_height=self.mouse.screen_h,
+        )
         self.last_palm: Optional[Landmark] = None
         self.filtered_palm: Optional[Landmark] = None
         self.last_palm_speed = 0.0
@@ -455,9 +463,6 @@ class DeskHandMouse:
         self.rotation_anchor_cross_angle: Optional[float] = None
         self.last_palm_core_points: Optional[tuple[Landmark, ...]] = None
         self.cursor_palm_core: Optional[Landmark] = None
-        self.contact_baseline: Optional[ContactMetrics] = None
-        self.contact_samples: list[ContactMetrics] = []
-        self.calibrating_contact = contact_gate
         self.last_contact_debug_at = 0.0
         self.index_tap = TapDetector(tap_delta, tap_time, tap_cooldown)
         self.middle_tap = TapDetector(tap_delta, tap_time, tap_cooldown)
@@ -675,72 +680,32 @@ class DeskHandMouse:
         )
 
     def start_contact_calibration(self) -> None:
-        if not self.contact_gate:
-            return
-        self.contact_baseline = None
-        self.contact_samples.clear()
-        self.calibrating_contact = True
+        """Reset lift/re-place state without discarding the saved desk model."""
+        self.lift_gate.reset()
         self.perspective_reference_scale = None
         self.perspective_filtered_scale = None
         self.last_perspective_gain = 1.0
         self.reset_motion()
-        self.logger.info("desk contact calibration started")
+        self.logger.info("lift reposition tracking reset")
 
     def _update_contact(self, lm: list[Landmark], palm: Landmark) -> tuple[bool, str]:
-        if not self.contact_gate:
-            return True, "palm move"
-
-        metrics = self._contact_metrics(lm, palm)
-        if self.calibrating_contact or self.contact_baseline is None:
-            self.contact_samples.append(metrics)
-            sample_count = len(self.contact_samples)
-            if sample_count >= self.contact_calibration_frames:
-                self.contact_baseline = tuple(
-                    sum(sample[i] for sample in self.contact_samples) / sample_count
-                    for i in range(4)
-                )
-                self.contact_samples.clear()
-                self.calibrating_contact = False
-                self.logger.info(
-                    "desk contact baseline z=%.5f scale=%.5f finger_y=%.5f flat_z=%.5f",
-                    self.contact_baseline[0],
-                    self.contact_baseline[1],
-                    self.contact_baseline[2],
-                    self.contact_baseline[3],
-                )
-                return False, "desk calibrated"
-            return False, f"calibrating desk {sample_count}/{self.contact_calibration_frames}"
-
-        base_z, base_scale, base_finger_y, base_flat_z = self.contact_baseline
-        z_error = abs(metrics[0] - base_z)
-        scale_error = abs(metrics[1] - base_scale) / max(base_scale, 0.001)
-        finger_error = abs(metrics[2] - base_finger_y)
-        flat_z_error = abs(metrics[3] - base_flat_z)
-
-        reasons = []
-        if z_error > self.contact_threshold:
-            reasons.append("z")
-        if scale_error > self.contact_scale_threshold:
-            reasons.append("scale")
-        if finger_error > self.contact_finger_threshold:
-            reasons.append("finger")
-        if flat_z_error > self.contact_flat_z_threshold:
-            reasons.append("flat")
-
-        if reasons:
+        del palm  # The calibrated gate uses only rigid wrist/MCP landmarks.
+        contact_ok, status, score = self.lift_gate.update(lm)
+        if not contact_ok:
             now = time.monotonic()
             if now - self.last_contact_debug_at >= 0.35:
                 self.last_contact_debug_at = now
                 self.logger.debug(
-                    "contact paused by %s: z=%.4f scale=%.3f finger=%.4f flat=%.4f",
-                    "+".join(reasons),
-                    z_error,
-                    scale_error,
-                    finger_error,
-                    flat_z_error,
+                    "lift reposition state=%s score=%.2f motion=%.1fpx "
+                    "speed=%.0fpx/s fast=%s enter=%.2f",
+                    self.lift_gate.state,
+                    score,
+                    self.lift_gate.last_motion_px,
+                    self.lift_gate.last_planar_speed,
+                    self.lift_gate.last_fast_planar,
+                    self.lift_gate.last_effective_enter,
                 )
-            return False, f"hand lifted: paused {reasons[0]}"
-        return True, "desk contact"
+        return contact_ok, status
 
     def _four_finger_spread(self, lm: list[Landmark]) -> float:
         palm_width = max(self._distance(lm[self.INDEX_MCP], lm[self.PINKY_MCP]), 0.001)
@@ -1186,11 +1151,16 @@ class DeskHandMouse:
             "enable_right_click",
             "enable_fist_scroll",
             "enable_show_desktop",
-            "contact_gate",
             "invert_y",
         ):
             if key in values:
                 setattr(self, key, bool(values[key]))
+        if "contact_gate" in values:
+            self.contact_gate = bool(values["contact_gate"])
+            self.lift_gate.configure(enabled=self.contact_gate)
+        if "lift_profile" in values:
+            profile = values["lift_profile"]
+            self.lift_gate.configure(profile=profile)
 
         threshold_changed = False
         for detector in self._press_detectors():
@@ -1344,22 +1314,6 @@ class DeskHandMouse:
         self.pending_index_strength = 0.0
         self.pending_middle_strength = 0.0
         self._reset_two_finger_gesture()
-
-    def _contact_metrics(self, lm: list[Landmark], palm: Landmark) -> ContactMetrics:
-        palm_width = self._distance(lm[self.INDEX_MCP], lm[self.PINKY_MCP])
-        palm_depth = self._distance(lm[self.WRIST], lm[self.MIDDLE_MCP])
-        hand_span = self._distance(lm[self.WRIST], lm[self.MIDDLE_TIP])
-        scale = (palm_width + palm_depth + hand_span) / 3.0
-
-        finger_pairs = (
-            (self.INDEX_TIP, self.INDEX_MCP),
-            (self.MIDDLE_TIP, self.MIDDLE_MCP),
-            (self.RING_TIP, self.RING_MCP),
-            (self.PINKY_TIP, self.PINKY_MCP),
-        )
-        finger_y = sum(lm[tip][1] - lm[mcp][1] for tip, mcp in finger_pairs) / len(finger_pairs)
-        flat_z = sum(abs(lm[tip][2] - lm[mcp][2]) for tip, mcp in finger_pairs) / max(scale, 0.001)
-        return palm[2], scale, finger_y, flat_z
 
     def _distance(self, a: Landmark, b: Landmark) -> float:
         return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)

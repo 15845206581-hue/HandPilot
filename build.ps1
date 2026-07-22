@@ -11,9 +11,9 @@ $python = Join-Path $venv 'Scripts\python.exe'
 $dist = Join-Path $project 'dist'
 $build = Join-Path $project 'build'
 $releaseRoot = Join-Path $project 'release'
-$packageName = 'HandPilot_v2.0'
+$packageName = 'HandPilot_v2.1'
 $packageRoot = Join-Path $releaseRoot $packageName
-$zipPath = Join-Path $releaseRoot 'HandPilot_v2.0_Portable.zip'
+$zipPath = Join-Path $releaseRoot 'HandPilot_v2.1_Portable.zip'
 
 function Assert-UnderProject([string]$Path) {
     $resolved = [System.IO.Path]::GetFullPath($Path)
@@ -99,7 +99,7 @@ Copy-Item -LiteralPath (Join-Path $project 'README.md') -Destination $packageRoo
 Copy-Item -LiteralPath (Join-Path $project 'LICENSE') -Destination $packageRoot -Force
 
 $buildInfo = @"
-HandPilot v2.0.0
+HandPilot v2.1.0
 Built: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
 Python: $(& $python --version 2>&1)
 Architecture: $env:PROCESSOR_ARCHITECTURE

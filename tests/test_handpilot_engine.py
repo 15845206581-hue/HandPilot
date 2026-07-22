@@ -632,6 +632,25 @@ class CursorFreezeTests(unittest.TestCase):
             )
         )
 
+    def test_lift_and_replace_resets_cursor_baseline_without_jump(self) -> None:
+        controller, mouse = make_controller()
+        controller.lift_gate.update = Mock(
+            side_effect=(
+                (False, "hand lifted: reposition", 6.0),
+                (False, "hand replaced: cursor reset", 0.4),
+                (True, "desk contact", 0.2),
+                (True, "desk contact", 0.2),
+            )
+        )
+
+        self.assertEqual(controller.update(hand_pose()), "hand lifted: reposition")
+        self.assertEqual(controller.update(hand_pose(dy=0.08)), "hand replaced: cursor reset")
+        self.assertEqual(controller.update(hand_pose(dy=0.08)), "palm move")
+        self.assertEqual(mouse.actions, [])
+
+        controller.update(hand_pose(dy=0.10))
+        self.assertEqual(mouse.actions, [("move", "cursor")])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,13 +6,15 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from handpilot_contact import valid_lift_profile
+
 APP_NAME = "HandPilot"
 DISPLAY_NAME = "HandPilot 桌面手势鼠标"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 STARTUP_VALUE_NAME = "HandPilot"
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "tuning_profile": 13,
+    "tuning_profile": 15,
     "camera": 1,
     "width": 960,
     "height": 540,
@@ -22,7 +24,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "preview_fps": 15,
     "sensitivity": 3.0,
     "rotation_sensitivity": 4.0,
-    "y_gain": 2.20,
+    "y_gain": 2.55,
     "perspective_strength": 2.40,
     "perspective_max_gain": 3.00,
     "smoothing": 0.78,
@@ -58,6 +60,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "contact_scale_threshold": 0.16,
     "contact_finger_threshold": 0.055,
     "contact_flat_z_threshold": 0.28,
+    "lift_profile": {},
     "invert_y": True,
     "show_landmarks": True,
     "auto_start_tracking": True,
@@ -202,6 +205,29 @@ def load_config() -> dict[str, Any]:
                     "rotation_sensitivity"
                 ]
                 config["tuning_profile"] = 13
+            if loaded_profile < 14:
+                # The former single-baseline contact gate was too sensitive to
+                # camera angle and finger pose. Require a fresh position-aware
+                # personal calibration before lift-to-reposition can run.
+                config["lift_profile"] = DEFAULT_CONFIG["lift_profile"].copy()
+                config["contact_gate"] = False
+                config["tuning_profile"] = 14
+            if loaded_profile < 15:
+                # 2.1's first calibration profile made vertical cursor travel
+                # merely equal to horizontal travel.  A small comfort boost
+                # reduces the physical forward/back hand movement required.
+                if loaded_profile >= 14 and "y_gain" in loaded:
+                    config["y_gain"] = max(
+                        0.5,
+                        min(5.0, float(config["y_gain"]) * 1.16),
+                    )
+                elif abs(float(config["y_gain"]) - 2.20) < 1e-6:
+                    config["y_gain"] = DEFAULT_CONFIG["y_gain"]
+                config["tuning_profile"] = 15
+            if config["contact_gate"] and not valid_lift_profile(
+                config.get("lift_profile")
+            ):
+                config["contact_gate"] = False
     except (OSError, ValueError, TypeError):
         pass
     return config

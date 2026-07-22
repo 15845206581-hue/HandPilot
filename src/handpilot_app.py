@@ -19,6 +19,7 @@ from tkinter import ttk
 from PIL import Image, ImageGrab, ImageTk
 
 from camera_worker import CameraWorker
+from handpilot_contact import valid_lift_profile
 from handpilot_engine import WinMouse
 from handpilot_config import (
     APP_NAME,
@@ -434,6 +435,13 @@ class HandPilotApp:
         self._quick_window: tk.Toplevel | None = None
         self._advanced_window: tk.Toplevel | None = None
         self._calibration_window: tk.Toplevel | None = None
+        self._calibration_step_widgets: list[dict[str, tk.Widget]] = []
+        self._calibration_progress_var: tk.DoubleVar | None = None
+        self._calibration_title_var: tk.StringVar | None = None
+        self._calibration_instruction_var: tk.StringVar | None = None
+        self._calibration_feedback_var: tk.StringVar | None = None
+        self._calibration_action_button: tk.Button | None = None
+        self._calibration_started = False
         self._save_buttons: list[tk.Button] = []
         self._tracking_only_buttons: list[tk.Button] = []
         self._settings_dirty = False
@@ -570,6 +578,15 @@ class HandPilotApp:
         style.map(
             "HandPilot.Horizontal.TScale",
             background=[("active", COLORS["accent_hover"])],
+        )
+        style.configure(
+            "HandPilot.Horizontal.TProgressbar",
+            troughcolor=COLORS["card_alt"],
+            background=COLORS["accent"],
+            borderwidth=0,
+            lightcolor=COLORS["accent"],
+            darkcolor=COLORS["accent"],
+            thickness=10,
         )
         style.configure(
             "HandPilot.TSpinbox",
@@ -1100,11 +1117,11 @@ class HandPilotApp:
         ).grid(row=0, column=0, sticky="w")
         calibration_button = self._button(
             preview_header,
-            "智能校准",
+            "个性化校准",
             self.start_adaptive_calibration,
             COLORS["accent_dark"],
             COLORS["text"],
-            width=8,
+            width=10,
         )
         calibration_button.grid(row=0, column=1, padx=(8, 4))
         reset_button = self._button(
@@ -1353,6 +1370,8 @@ class HandPilotApp:
 
     def _gesture_from_status(self, text: str) -> tuple[str, str, str] | None:
         value = text.lower()
+        if "抬手" in text or "落桌" in text or "重新放置" in text:
+            return "move", "抬手重定位", "落桌稳定后无跳变接续"
         if "double click" in value or "双击" in text:
             return "double", "食指连按 · 双击", "两次独立短按"
         if "right click" in value or "右键" in text:
@@ -1378,6 +1397,12 @@ class HandPilotApp:
     @staticmethod
     def _command_from_status(text: str) -> tuple[str, str, str, str] | None:
         value = text.lower()
+        if "手已抬起" in text:
+            return "reposition", "抬手重定位", "移动后重新放到桌面", COLORS["accent"]
+        if "正在落桌" in text:
+            return "reposition", "正在落桌", "短暂保持稳定即可接续", COLORS["warning"]
+        if "重新放置完成" in text:
+            return "ready", "重新放置完成", "光标已从新位置无跳变接续", COLORS["success"]
         if "double click" in value or "双击" in text:
             return "double", "双击", "食指快速连按两次", "#ff9fd6"
         if "right click" in value or "右键点击" in text:
@@ -1837,6 +1862,14 @@ class HandPilotApp:
             worker.set_fist_scroll_sensitivity(value)
 
     def _apply_live_flag(self, key: str, variable: tk.Variable) -> None:
+        if (
+            key == "contact_gate"
+            and bool(variable.get())
+            and not valid_lift_profile(self.config.get("lift_profile"))
+        ):
+            variable.set(False)
+            self._set_status("请先运行个性化校准，再启用抬手重新放置", "warning")
+            return
         worker = self.worker
         if worker and worker.running:
             worker.update_live_settings({key: bool(variable.get())})
@@ -1904,40 +1937,43 @@ class HandPilotApp:
             return
         window = tk.Toplevel(self.root)
         self._calibration_window = window
-        window.title("HandPilot 智能校准")
-        window.geometry("560x560")
+        window.title("HandPilot 个性化校准")
+        window.geometry("620x720")
         window.resizable(False, False)
         window.configure(bg=COLORS["bg"])
         window.transient(self.root)
         window.grab_set()
+        self._calibration_started = False
+        self._calibration_step_widgets = []
         try:
             window.iconbitmap(resource_path("handpilot.ico"))
         except tk.TclError:
             pass
 
         header = tk.Frame(window, bg=COLORS["bg"])
-        header.pack(fill="x", padx=28, pady=(24, 16))
+        header.pack(fill="x", padx=28, pady=(18, 10))
         tk.Label(
             header,
-            text="智能校准",
+            text="个性化校准",
             font=(FONT_UI, 18, "bold"),
             bg=COLORS["bg"],
             fg=COLORS["text"],
         ).pack(anchor="w")
         tk.Label(
             header,
-            text="用三组简单动作，为你的手和摄像头角度生成个人参数。",
+            text="动作达标后由你确认下一步；全程仅在本机处理。",
             font=(FONT_UI, 9),
             bg=COLORS["bg"],
             fg=COLORS["muted"],
         ).pack(anchor="w", pady=(5, 0))
 
         steps = tk.Frame(window, bg=COLORS["bg"])
-        steps.pack(fill="both", expand=True, padx=28)
+        steps.pack(fill="x", padx=28)
         for number, title, detail in (
-            ("01", "保持手掌静止", "测量自然抖动，生成移动死区与平滑参数"),
-            ("02", "左右往返一次", "记录横向移动范围，作为视角补偿基准"),
-            ("03", "上下往返一次", "计算斜拍条件下的垂直灵敏度补偿"),
+            ("01", "保持手掌静止约 3 秒", "采集更完整的自然抖动，生成死区与平滑参数"),
+            ("02", "贴桌左右往返两轮", "使用较大幅度，学习横向范围与桌面平面"),
+            ("03", "贴桌上下往返两轮", "使用较大幅度，学习斜拍补偿与远近尺寸变化"),
+            ("04", "抬起并重新放下三次", "正常抬起、挪动、落桌，学习你的离桌特征"),
         ):
             row = tk.Frame(
                 steps,
@@ -1945,54 +1981,117 @@ class HandPilotApp:
                 highlightthickness=1,
                 highlightbackground=COLORS["line"],
             )
-            row.pack(fill="x", pady=5)
-            tk.Label(
+            row.pack(fill="x", pady=3)
+            number_label = tk.Label(
                 row,
                 text=number,
                 font=(FONT_MONO, 10, "bold"),
                 bg=COLORS["card_alt"],
-                fg=COLORS["accent"],
+                fg=COLORS["subtle"],
                 padx=12,
-                pady=15,
-            ).pack(side="left", fill="y")
+                pady=8,
+            )
+            number_label.pack(side="left", fill="y")
             copy = tk.Frame(row, bg=COLORS["card"])
-            copy.pack(side="left", fill="both", expand=True, padx=14, pady=9)
-            tk.Label(
+            copy.pack(side="left", fill="both", expand=True, padx=14, pady=5)
+            title_label = tk.Label(
                 copy,
                 text=title,
                 font=(FONT_UI, 10, "bold"),
                 bg=COLORS["card"],
-                fg=COLORS["text"],
-            ).pack(anchor="w")
-            tk.Label(
+                fg=COLORS["muted"],
+            )
+            title_label.pack(anchor="w")
+            detail_label = tk.Label(
                 copy,
                 text=detail,
                 font=(FONT_UI, 8),
                 bg=COLORS["card"],
-                fg=COLORS["muted"],
-            ).pack(anchor="w", pady=(2, 0))
+                fg=COLORS["subtle"],
+            )
+            detail_label.pack(anchor="w", pady=(2, 0))
+            self._calibration_step_widgets.append(
+                {
+                    "row": row,
+                    "number": number_label,
+                    "copy": copy,
+                    "title": title_label,
+                    "detail": detail_label,
+                }
+            )
 
-        note = tk.Label(
+        live = tk.Frame(
             window,
-            text="校准期间不会移动或点击鼠标 · 全程在本机完成",
-            font=(FONT_UI, 8),
-            bg=COLORS["card_alt"],
-            fg=COLORS["muted"],
-            padx=12,
-            pady=8,
+            bg=COLORS["panel"],
+            highlightthickness=1,
+            highlightbackground=COLORS["line"],
         )
-        note.pack(fill="x", padx=28, pady=(12, 0))
+        live.pack(fill="x", padx=28, pady=(12, 0))
+        self._calibration_title_var = tk.StringVar(value="准备开始")
+        self._calibration_instruction_var = tk.StringVar(
+            value="将手掌放入画面，然后点击“开始第一步”"
+        )
+        self._calibration_feedback_var = tk.StringVar(
+            value="校准不会自动跳步，也不会控制鼠标"
+        )
+        self._calibration_progress_var = tk.DoubleVar(value=0.0)
+        tk.Label(
+            live,
+            textvariable=self._calibration_title_var,
+            font=(FONT_UI, 11, "bold"),
+            bg=COLORS["panel"],
+            fg=COLORS["text"],
+        ).pack(anchor="w", padx=16, pady=(12, 2))
+        tk.Label(
+            live,
+            textvariable=self._calibration_instruction_var,
+            font=(FONT_UI, 9),
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+        ).pack(anchor="w", padx=16)
+        ttk.Progressbar(
+            live,
+            variable=self._calibration_progress_var,
+            maximum=100,
+            style="HandPilot.Horizontal.TProgressbar",
+        ).pack(fill="x", padx=16, pady=(10, 7))
+        tk.Label(
+            live,
+            textvariable=self._calibration_feedback_var,
+            font=(FONT_UI, 8),
+            bg=COLORS["panel"],
+            fg=COLORS["warning"],
+            wraplength=520,
+            justify="left",
+        ).pack(anchor="w", padx=16, pady=(0, 12))
 
         actions = tk.Frame(window, bg=COLORS["bg"])
-        actions.pack(fill="x", padx=28, pady=20)
+        actions.pack(fill="x", padx=28, pady=(12, 14))
 
         def close_window() -> None:
-            self._calibration_window = None
-            window.destroy()
+            self._close_calibration_window(cancel=True)
 
-        def begin() -> None:
-            close_window()
-            self._begin_adaptive_calibration()
+        def primary_action() -> None:
+            if (
+                self._calibration_action_button is not None
+                and str(self._calibration_action_button.cget("state")) == "disabled"
+            ):
+                return
+            if not self._calibration_started:
+                self._calibration_started = True
+                if self._calibration_action_button:
+                    self._calibration_action_button.configure(
+                        text="正在检测动作…",
+                        state="disabled",
+                    )
+                self._begin_adaptive_calibration()
+                return
+            if self.worker and self.worker.running:
+                self._calibration_action_button.configure(
+                    text="正在切换…",
+                    state="disabled",
+                )
+                self.worker.advance_adaptive_calibration()
 
         self._button(
             actions,
@@ -2002,18 +2101,83 @@ class HandPilotApp:
             COLORS["text"],
             width=9,
         ).pack(side="right", padx=(8, 0))
-        self._button(
+        self._calibration_action_button = self._button(
             actions,
-            "开始校准",
-            begin,
+            "开始第一步",
+            primary_action,
             COLORS["accent"],
             "#06131d",
             width=12,
-        ).pack(side="right")
+        )
+        self._calibration_action_button.pack(side="right")
         window.protocol("WM_DELETE_WINDOW", close_window)
         window.bind("<Escape>", lambda _event: close_window())
-        window.bind("<Return>", lambda _event: begin())
+        window.bind("<Return>", lambda _event: primary_action())
         self.root.after_idle(lambda: self._activate_child(window))
+
+    def _close_calibration_window(self, *, cancel: bool) -> None:
+        window = self._calibration_window
+        self._pending_calibration = False
+        if cancel and self._calibration_started and self.worker:
+            self.worker.cancel_adaptive_calibration()
+            self._set_status("个性化校准已取消，原配置未改变", "muted")
+        self._calibration_window = None
+        self._calibration_started = False
+        self._calibration_step_widgets = []
+        self._calibration_progress_var = None
+        self._calibration_title_var = None
+        self._calibration_instruction_var = None
+        self._calibration_feedback_var = None
+        self._calibration_action_button = None
+        if window and window.winfo_exists():
+            try:
+                window.grab_release()
+            except tk.TclError:
+                pass
+            window.destroy()
+
+    def _update_calibration_progress(self, progress: dict) -> None:
+        window = self._calibration_window
+        if not window or not window.winfo_exists():
+            return
+        stage = int(progress.get("stage", 0))
+        ready = bool(progress.get("ready", False))
+        if self._calibration_title_var is not None:
+            self._calibration_title_var.set(str(progress.get("title", "校准中")))
+        if self._calibration_instruction_var is not None:
+            self._calibration_instruction_var.set(
+                str(progress.get("instruction", "请按提示完成动作"))
+            )
+        if self._calibration_feedback_var is not None:
+            self._calibration_feedback_var.set(str(progress.get("feedback", "")))
+        if self._calibration_progress_var is not None:
+            self._calibration_progress_var.set(float(progress.get("progress", 0)))
+
+        for index, widgets in enumerate(self._calibration_step_widgets):
+            if index < stage:
+                number_fg = title_fg = COLORS["success"]
+                border = COLORS["success"]
+            elif index == stage:
+                number_fg = COLORS["success"] if ready else COLORS["accent"]
+                title_fg = COLORS["text"]
+                border = COLORS["success"] if ready else COLORS["accent"]
+            else:
+                number_fg = title_fg = COLORS["subtle"]
+                border = COLORS["line"]
+            widgets["row"].configure(highlightbackground=border)
+            widgets["number"].configure(fg=number_fg)
+            widgets["title"].configure(fg=title_fg)
+
+        button = self._calibration_action_button
+        if button is not None:
+            button.configure(
+                text=str(progress.get("action_label", "进入下一步")),
+                state="normal" if ready else "disabled",
+            )
+            if ready:
+                self._set_button_palette(button, COLORS["success"], "#061812")
+            else:
+                self._set_button_palette(button, COLORS["accent"], "#06131d")
 
     def _begin_adaptive_calibration(self) -> None:
         self._pending_calibration = True
@@ -2022,7 +2186,7 @@ class HandPilotApp:
             self._pending_calibration = False
         else:
             self.start_tracking()
-        self._set_status("智能校准准备中", "warning")
+        self._set_status("个性化校准准备中", "warning")
 
     def save_diagnostic_trace(self) -> None:
         if self.worker and self.worker.running:
@@ -2141,10 +2305,12 @@ class HandPilotApp:
             if self._pending_calibration and self.worker:
                 self.worker.start_adaptive_calibration()
                 self._pending_calibration = False
-                self._set_status("智能校准已开始", "warning")
+                self._set_status("个性化校准第一步：等待动作达标", "warning")
         elif kind == "error":
             message = event[1]
             self._pending_calibration = False
+            if self._calibration_window:
+                self._close_calibration_window(cancel=False)
             self._set_status("启动失败", "danger")
             self.primary_button.configure(text="开始控制")
             self._set_button_palette(self.primary_button, COLORS["accent"], "#06131d")
@@ -2154,6 +2320,8 @@ class HandPilotApp:
                 messagebox.showerror("HandPilot 无法启动", message, parent=self.root)
         elif kind == "stopped":
             self._pending_calibration = False
+            if self._calibration_window and self._calibration_started:
+                self._close_calibration_window(cancel=False)
             self.worker = None
             self.fps_var.set("FPS --")
             self.camera_var.set(f"摄像头 {self.vars['camera'].get()}")
@@ -2168,13 +2336,34 @@ class HandPilotApp:
             self._last_gesture_kind = None
             self.photo = None
             self._update_tray_menu()
+        elif kind == "calibration_progress":
+            progress = event[1]
+            self._update_calibration_progress(progress)
+            if bool(progress.get("ready", False)):
+                self._set_status(
+                    f"{progress.get('title', '当前步骤')}已达标，请确认下一步",
+                    "success",
+                )
+            else:
+                self._set_status(str(progress.get("feedback", "正在校准")), "warning")
+        elif kind == "calibration_waiting":
+            self._set_status(str(event[1]), "warning")
+        elif kind == "calibration_cancelled":
+            self._set_status("个性化校准已取消，原配置未改变", "muted")
         elif kind == "calibration_complete":
             result = event[1]
+            self._close_calibration_window(cancel=False)
             self.vars["smoothing"].set(float(result["smoothing"]))
             self.advanced_vars["deadzone"].set(float(result["deadzone"]))
             self.advanced_vars["y_gain"].set(float(result["y_gain"]))
+            lift_ready = bool(result.get("lift_ready", False))
+            self.config["lift_profile"] = result.get("lift_profile", {})
+            self.advanced_vars["contact_gate"].set(lift_ready)
             self.save_settings(silent=True)
-            self._set_status("智能校准完成并已保存", "success")
+            if lift_ready:
+                self._set_status("个性化校准完成；抬手重新放置已启用", "success")
+            else:
+                self._set_status("移动参数已保存；抬手阶段不清晰，请重新校准", "warning")
             self._show_calibration_result(result)
         elif kind == "trace_saved":
             path = event[1]
@@ -2226,7 +2415,7 @@ class HandPilotApp:
     def _show_calibration_result(self, result: dict) -> None:
         window = tk.Toplevel(self.root)
         window.title("HandPilot 校准完成")
-        window.geometry("560x410")
+        window.geometry("560x480")
         window.resizable(False, False)
         window.configure(bg=COLORS["bg"])
         window.transient(self.root)
@@ -2245,7 +2434,7 @@ class HandPilotApp:
         ).pack(anchor="w", padx=28, pady=(26, 4))
         tk.Label(
             window,
-            text="个人参数已即时应用并保存。",
+            text="个人移动参数与当前机位的桌面模型已即时保存。",
             font=(FONT_UI, 9),
             bg=COLORS["bg"],
             fg=COLORS["muted"],
@@ -2289,8 +2478,26 @@ class HandPilotApp:
             ).pack(pady=(0, 16))
 
         confidence = float(result["confidence"])
+        lift_ready = bool(result.get("lift_ready", False))
+        lift_box = tk.Frame(window, bg=COLORS["card_alt"])
+        lift_box.pack(fill="x", padx=28, pady=(18, 0))
+        tk.Label(
+            lift_box,
+            text="抬手重新放置",
+            font=(FONT_UI, 9, "bold"),
+            bg=COLORS["card_alt"],
+            fg=COLORS["text"],
+        ).pack(side="left", padx=14, pady=12)
+        tk.Label(
+            lift_box,
+            text="已启用" if lift_ready else "未启用 · 请重做抬手阶段",
+            font=(FONT_UI, 9, "bold"),
+            bg=COLORS["card_alt"],
+            fg=COLORS["success"] if lift_ready else COLORS["warning"],
+        ).pack(side="right", padx=14, pady=12)
+
         confidence_box = tk.Frame(window, bg=COLORS["card_alt"])
-        confidence_box.pack(fill="x", padx=28, pady=18)
+        confidence_box.pack(fill="x", padx=28, pady=(8, 18))
         tk.Label(
             confidence_box,
             text="校准可信度",
@@ -2410,7 +2617,7 @@ class HandPilotApp:
         )
         behavior_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=4)
         for label, key in (
-            ("桌面接触校准门控", "contact_gate"),
+            ("抬手重新放置（需个性化校准）", "contact_gate"),
             ("反转垂直移动方向", "invert_y"),
             ("自动降低延迟", "adaptive_inference"),
             ("启用全局快捷键（Ctrl+Alt+Space）", "global_hotkeys"),
@@ -2821,6 +3028,8 @@ def run_self_test(output: str | None) -> int:
             and 45.0 <= DEFAULT_CONFIG["desktop_swipe_distance_px"] <= 160.0
             and isinstance(DEFAULT_CONFIG["command_hud_enabled"], bool)
             and isinstance(DEFAULT_CONFIG["command_hud_always"], bool)
+            and isinstance(DEFAULT_CONFIG["lift_profile"], dict)
+            and DEFAULT_CONFIG["tuning_profile"] >= 15
             and 0 < DEFAULT_CONFIG["smoothing"] < 1
             and DEFAULT_CONFIG["press_release_delta"] < DEFAULT_CONFIG["press_click_delta"]
             and 0.10 <= DEFAULT_CONFIG["index_retrigger_cooldown"] <= 0.30
