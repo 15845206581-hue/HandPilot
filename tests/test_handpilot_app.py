@@ -159,6 +159,10 @@ class CommandHudTests(unittest.TestCase):
             HandPilotApp._command_from_status("手腕右转：光标向右")[:2],
             ("move", "光标移动"),
         )
+        self.assertEqual(
+            HandPilotApp._command_from_status("等待手掌进入画面")[:2],
+            ("tracking_lost", "等待手掌"),
+        )
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from handpilot_contact import valid_lift_profile
 
 APP_NAME = "HandPilot"
 DISPLAY_NAME = "HandPilot 桌面手势鼠标"
-VERSION = "2.1.0"
+VERSION = "2.5.0"
 STARTUP_VALUE_NAME = "HandPilot"
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -69,6 +69,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "global_hotkeys": True,
     "command_hud_enabled": True,
     "command_hud_always": False,
+    "pet_click_through": True,
     "diagnostic_buffer_seconds": 8.0,
 }
 

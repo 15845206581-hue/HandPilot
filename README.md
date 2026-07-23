@@ -1,12 +1,18 @@
-# HandPilot 2.1
+# HandPilot 2.5
 
-把桌面上的手变成鼠标。HandPilot 2.1 是一款面向 Windows 的本地手势控制软件：普通摄像头从斜上方观察手掌，即可完成光标移动、点击、双击、右键、滚轮、桌面切换，以及像真实鼠标一样抬手重新放置。
+把桌面上的手变成鼠标。HandPilot 2.5 是一款面向 Windows 的本地手势控制软件：普通摄像头从斜上方观察手掌，即可完成光标移动、点击、双击、右键、滚轮、桌面切换，以及像真实鼠标一样抬手重新放置。
 
-> A privacy-first, camera-based hand mouse for Windows with palm-stabilized cursor control, gesture actions, and a live command HUD.
+> A privacy-first, camera-based hand mouse for Windows with palm-stabilized cursor control, gesture actions, and the animated Mobi command pet.
 
-![HandPilot 2.0 Motion Deck 主界面](docs/handpilot-v2.0.png)
+![HandPilot 2.5 主界面](docs/handpilot-v2.5.png)
 
-![HandPilot 2.0 指令悬浮窗](docs/handpilot-v2.0-hud.png)
+![HandPilot 2.5 Mobi 悬浮宠物](docs/handpilot-v2.5-mobi.png)
+
+## 2.5 正式版
+
+2.5 将实时指令悬浮窗升级为 Mobi 动画宠物。移动、单击、双击、右键、滚轮、桌面切换和追踪丢失都有独立动画；连续高频输入会合并为状态，不会逐条排队抽搐。Mobi 默认置顶并开启鼠标穿透，可在快速设置中选择最小化时显示、始终显示，或关闭穿透后拖动位置。
+
+主界面同步重整了视觉层级、排版、间距、交互反馈与响应式布局。设置项改为明确的“已开启 / 已关闭”整行开关，Mobi 设置在窄侧栏中也能完整显示。
 
 ## 2.1 正式版
 
@@ -34,7 +40,8 @@
 - 握拳滚轮灵敏度可在界面中实时调整。
 - 握拳后会锁定本次移动的横纵方向：纵向锁定后只滚动，横向锁定后只切换桌面，两个命令不会在一次握拳中互相误触。
 - 四指桌面手势已停用，避免正常移动、点按和张手过程中意外进入桌面状态。
-- 指令悬浮窗会持续保持在普通窗口最上层且不抢键盘焦点；主窗口最小化或收进托盘后仍可显示光标移动、点击、滚轮与桌面手势，也可设置为始终显示。
+- Mobi 悬浮宠物会用不同小动画反馈光标移动、点击、双击、右键、滚轮、桌面切换和追踪丢失；连续高频指令会合并成状态而不是逐条排队，避免频繁使用时抽搐。
+- Mobi 会持续保持在普通窗口最上层且不抢键盘焦点；默认开启鼠标穿透，不会挡住下方软件的点击。设置中关闭穿透后可以拖动位置或右键关闭，也可选择最小化时显示或始终显示。
 - 四阶段个性化校准会实时检查约 3 秒的静止稳定度、两轮横纵大幅往返和三次完整抬手；动作达标后由用户确认进入下一步，机位变化后可随时重做。
 - 抬手重新放置采用“贴桌—抬手确认—悬空—稳定落桌”状态机，落桌后重建掌心基准而不移动光标。
 - 异步手部识别优先处理最新画面，并按实时延迟自动调整识别分辨率。
@@ -68,9 +75,9 @@
 
 ## 下载与使用
 
-当前 GitHub 稳定版为 2.1，可从 **Releases** 页面下载 `HandPilot_v2.1_Portable.zip`，或使用下面的直链：
+当前 GitHub 稳定版为 2.5，可从 **Releases** 页面下载 `HandPilot_v2.5_Portable.zip`，或使用下面的直链：
 
-[下载 HandPilot 2.1 稳定版](https://github.com/gonndxx/HandPilot/releases/latest/download/HandPilot_v2.1_Portable.zip)
+[下载 HandPilot 2.5 稳定版](https://github.com/gonndxx/HandPilot/releases/latest/download/HandPilot_v2.5_Portable.zip)
 
 免安装使用：
 
@@ -106,7 +113,7 @@ $env:PYTHONPATH = "$PWD\src;$PWD\tests"
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-82 项自动化测试覆盖手掌静止防漂移、整手移动、腕转辅助横移、食指单击与快速连按隔离、斜拍纵向补偿、远近透视补偿、握拳滚轮、握拳横纵方向锁、位置相关桌面平面、指尖隔离、抬手预冻结与迟滞、高速贴桌移动豁免、单帧离桌尖峰恢复、悬空移动、稳定落桌、无跳变接续、配置持久化、垂直舒适增益、无效校准保护、悬浮窗状态、系统级全局快捷键、动作达标判定、短时与小幅动作拦截、手动阶段确认、延迟自适应和真实视频关键点回放。仓库只保留用于回归的 21 点轨迹，不包含公开视频文件。
+89 项自动化测试覆盖手掌静止防漂移、整手移动、腕转辅助横移、食指单击与快速连按隔离、斜拍纵向补偿、远近透视补偿、握拳滚轮、握拳横纵方向锁、位置相关桌面平面、指尖隔离、抬手预冻结与迟滞、高速贴桌移动豁免、单帧离桌尖峰恢复、悬空移动、稳定落桌、无跳变接续、配置持久化、垂直舒适增益、无效校准保护、Mobi 动画状态合并与优先级、系统级全局快捷键、动作达标判定、短时与小幅动作拦截、手动阶段确认、延迟自适应和真实视频关键点回放。仓库只保留用于回归的 21 点轨迹，不包含公开视频文件。
 
 ## 构建 Windows 便携包
 
@@ -118,8 +125,8 @@ $env:PYTHONPATH = "$PWD\src;$PWD\tests"
 
 ```text
 release/
-├── HandPilot_v2.1/
-└── HandPilot_v2.1_Portable.zip
+├── HandPilot_v2.5/
+└── HandPilot_v2.5_Portable.zip
 ```
 
 依赖已经安装时可以使用 `.\build.ps1 -NoInstall` 跳过安装步骤。
@@ -133,7 +140,7 @@ release/
 ## 项目结构
 
 ```text
-src/                     应用、手势引擎与 MediaPipe 模型
+src/                     应用、手势引擎、Mobi 动画资源与 MediaPipe 模型
 tests/                   单元测试、合成手模型和回放工具
 real_video_eval/         真实视频来源说明与关键点回归轨迹
 package/                 当前用户安装与卸载脚本

@@ -21,6 +21,7 @@ from PIL import Image, ImageGrab, ImageTk
 from camera_worker import CameraWorker
 from handpilot_contact import valid_lift_profile
 from handpilot_engine import WinMouse
+from mobi_pet import MobiSpriteLibrary, PetAnimationController
 from handpilot_config import (
     APP_NAME,
     DEFAULT_CONFIG,
@@ -45,23 +46,27 @@ except ImportError:
 
 
 COLORS = {
-    "bg": "#080d17",
-    "panel": "#0e1726",
-    "card": "#131f31",
-    "card_alt": "#1a2a41",
-    "card_hover": "#20344f",
-    "preview": "#050a12",
-    "accent": "#58c8ff",
-    "accent_hover": "#7bd4ff",
-    "accent_dark": "#0f79a8",
-    "success": "#43d9aa",
-    "warning": "#ffc66d",
-    "danger": "#ff7c88",
-    "text": "#f7f9fd",
-    "muted": "#a7b5c9",
-    "subtle": "#74849c",
-    "line": "#2a3b55",
-    "focus": "#a6e3ff",
+    "bg": "#070b12",
+    "panel": "#0d1521",
+    "card": "#111c2b",
+    "card_alt": "#18263a",
+    "card_hover": "#20344c",
+    "preview": "#04070d",
+    "accent": "#62d1ff",
+    "accent_hover": "#86ddff",
+    "accent_dark": "#16769f",
+    "accent_soft": "#102d40",
+    "success": "#4de0b5",
+    "success_soft": "#102f2a",
+    "warning": "#f5c873",
+    "danger": "#ff8293",
+    "danger_soft": "#391c27",
+    "text": "#f5f7fb",
+    "muted": "#b5c1d0",
+    "subtle": "#8292a8",
+    "line": "#26364a",
+    "line_soft": "#192638",
+    "focus": "#b5e9ff",
 }
 
 FONT_UI = "Microsoft YaHei UI"
@@ -196,110 +201,131 @@ class WindowsTrackingHotkey(WindowsGlobalHotkey):
 
 
 class CommandHud:
-    """Small always-on-top command display that stays visible with the main window hidden."""
+    """Always-on-top Mobi pet that visualizes the latest mouse command."""
 
-    HOLD_SECONDS = 0.68
     TOPMOST_GUARD_MS = 900
+    ANIMATION_TICK_MS = 24
+    WIDTH = 252
+    HEIGHT = 286
+    TRANSPARENT_KEY = "#010203"
 
-    def __init__(self, root: tk.Tk, on_close) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        on_close,
+        *,
+        click_through: bool = True,
+    ) -> None:
         self.root = root
         self.on_close = on_close
+        self.click_through = bool(click_through)
         self.window = tk.Toplevel(root)
-        self.window.title("HandPilot 指令悬浮窗")
+        self.window.title("HandPilot Mobi 悬浮宠物")
         self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
         try:
-            self.window.attributes("-alpha", 0.94)
+            self.window.attributes("-transparentcolor", self.TRANSPARENT_KEY)
         except tk.TclError:
             pass
-        self.window.configure(bg=COLORS["accent"])
-        self.window.geometry("300x156")
+        self.window.configure(bg=self.TRANSPARENT_KEY)
+        self.window.geometry(f"{self.WIDTH}x{self.HEIGHT}")
         self._drag_origin: tuple[int, int, int, int] | None = None
-        self._hold_until = 0.0
-        self._last_action_key: str | None = None
-        self._recent: deque[str] = deque(maxlen=3)
         self._topmost_after: str | None = None
+        self._animation_after: str | None = None
+        self._destroyed = False
+        self._last_rendered: tuple[str, int] | None = None
+        self._last_status_state: str | None = None
+        self._status_by_state: dict[str, tuple[str, str, str]] = {
+            "idle": ("等待手势", "Mobi 正在监听你的操作", COLORS["muted"]),
+            "move": ("光标移动", "掌心正在控制光标", COLORS["accent"]),
+            "left_click": ("左键", "青色左键耳已响应", COLORS["success"]),
+            "double_click": ("双击", "连续两次点击", "#ff9fd6"),
+            "right_click": ("右键", "珊瑚色右键耳已响应", "#bca6ff"),
+            "scroll_up": ("向上滚动", "滚轮持续向上", COLORS["warning"]),
+            "scroll_down": ("向下滚动", "滚轮持续向下", COLORS["warning"]),
+            "desktop_toggle": ("桌面切换", "显示桌面 / 返回窗口", COLORS["danger"]),
+            "tracking_lost": ("重新定位", "正在等待手掌稳定落下", COLORS["warning"]),
+        }
 
-        shell = tk.Frame(
+        self.sprite_library = MobiSpriteLibrary(
+            resource_path("mobi_pet_assets/animation-manifest.json"),
+            resource_path("mobi_pet_assets/mobi-spritesheet.webp"),
+        )
+        self.animation = PetAnimationController(self.sprite_library.specs)
+        self._photo_frames: dict[str, tuple[ImageTk.PhotoImage, ...]] = {
+            state_id: tuple(
+                ImageTk.PhotoImage(frame, master=self.window)
+                for frame in self.sprite_library.frames_for(state_id)
+            )
+            for state_id in self.sprite_library.specs
+        }
+
+        self.canvas = tk.Canvas(
             self.window,
-            bg=COLORS["panel"],
-            highlightthickness=1,
-            highlightbackground=COLORS["line"],
+            width=self.WIDTH,
+            height=self.HEIGHT,
+            bg=self.TRANSPARENT_KEY,
+            highlightthickness=0,
+            borderwidth=0,
         )
-        shell.pack(fill="both", expand=True, padx=1, pady=1)
-        header = tk.Frame(shell, bg=COLORS["panel"])
-        header.pack(fill="x", padx=12, pady=(9, 2))
-        self.dot = tk.Label(
-            header,
-            text="●",
-            font=(FONT_UI, 8, "bold"),
-            bg=COLORS["panel"],
-            fg=COLORS["success"],
+        self.canvas.pack(fill="both", expand=True)
+        initial_photo = self._photo_frames["idle"][0]
+        self._current_photo = initial_photo
+        self.pet_item = self.canvas.create_image(
+            self.WIDTH // 2,
+            106,
+            image=initial_photo,
+            anchor="center",
         )
-        self.dot.pack(side="left")
-        tk.Label(
-            header,
-            text="HANDPILOT INPUT",
-            font=(FONT_MONO, 8, "bold"),
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-        ).pack(side="left", padx=(6, 0))
-        close = tk.Label(
-            header,
-            text="×",
-            cursor="hand2",
+        self.bubble = self.canvas.create_rectangle(
+            16,
+            214,
+            self.WIDTH - 16,
+            self.HEIGHT - 10,
+            fill=COLORS["panel"],
+            outline=COLORS["accent_dark"],
+            width=1,
+        )
+        self.status_dot = self.canvas.create_oval(
+            29,
+            229,
+            37,
+            237,
+            fill=COLORS["muted"],
+            outline="",
+        )
+        self.command_text = self.canvas.create_text(
+            45,
+            224,
+            anchor="nw",
+            text="等待手势",
+            fill=COLORS["text"],
             font=(FONT_UI, 11, "bold"),
-            bg=COLORS["panel"],
-            fg=COLORS["subtle"],
-            padx=4,
         )
-        close.pack(side="right")
-        close.bind("<Button-1>", lambda _event: self.on_close())
-
-        self.command_var = tk.StringVar(value="等待指令")
-        self.detail_var = tk.StringVar(value="开始控制后实时显示鼠标动作")
-        self.recent_var = tk.StringVar(value="最近  --")
-        self.command_label = tk.Label(
-            shell,
-            textvariable=self.command_var,
-            anchor="w",
-            font=(FONT_UI, 15, "bold"),
-            bg=COLORS["panel"],
-            fg=COLORS["text"],
-        )
-        self.command_label.pack(fill="x", padx=14)
-        tk.Label(
-            shell,
-            textvariable=self.detail_var,
-            anchor="w",
+        self.detail_text = self.canvas.create_text(
+            29,
+            249,
+            anchor="nw",
+            text="Mobi 正在监听你的操作",
+            fill=COLORS["muted"],
             font=(FONT_UI, 8),
-            bg=COLORS["panel"],
-            fg=COLORS["muted"],
-        ).pack(fill="x", padx=14, pady=(1, 5))
-        tk.Label(
-            shell,
-            textvariable=self.recent_var,
-            anchor="w",
-            font=(FONT_MONO, 7),
-            bg=COLORS["card"],
-            fg=COLORS["subtle"],
-            padx=12,
-            pady=5,
-        ).pack(fill="x", side="bottom")
-
-        for widget in (self.window, shell, header, self.command_label):
-            widget.bind("<ButtonPress-1>", self._start_drag)
-            widget.bind("<B1-Motion>", self._drag)
+        )
+        self.canvas.bind("<ButtonPress-1>", self._start_drag)
+        self.canvas.bind("<B1-Motion>", self._drag)
+        self.canvas.bind("<Button-3>", lambda _event: self.on_close())
         self.window.update_idletasks()
         self._place_default()
+        self.set_click_through(self.click_through)
+        self._schedule_animation()
 
     def _place_default(self) -> None:
-        width = 300
-        x = max(12, self.window.winfo_screenwidth() - width - 24)
-        self.window.geometry(f"{width}x156+{x}+28")
+        x = max(12, self.window.winfo_screenwidth() - self.WIDTH - 24)
+        self.window.geometry(f"{self.WIDTH}x{self.HEIGHT}+{x}+28")
 
     def _start_drag(self, event: tk.Event) -> None:
+        if self.click_through:
+            return
         self._drag_origin = (
             int(event.x_root),
             int(event.y_root),
@@ -308,7 +334,7 @@ class CommandHud:
         )
 
     def _drag(self, event: tk.Event) -> None:
-        if self._drag_origin is None:
+        if self.click_through or self._drag_origin is None:
             return
         start_x, start_y, window_x, window_y = self._drag_origin
         x = window_x + int(event.x_root) - start_x
@@ -317,23 +343,81 @@ class CommandHud:
 
     def push(self, key: str, label: str, detail: str, color: str) -> None:
         now = time.monotonic()
-        if key == "move" and now < self._hold_until:
+        accepted = self.animation.notify(key, now=now)
+        target = self.animation.COMMAND_TO_STATE.get(key)
+        if target is not None and (accepted or self.animation.state == target):
+            self._status_by_state[target] = (label, detail, color)
+            self._render_status(target)
+
+    def set_click_through(self, enabled: bool) -> None:
+        self.click_through = bool(enabled)
+        if os.name != "nt":
             return
-        self.command_var.set(label)
-        self.detail_var.set(detail)
-        self.command_label.configure(fg=color)
-        self.dot.configure(fg=color)
-        if key != "move":
-            self._hold_until = now + self.HOLD_SECONDS
-            if key != self._last_action_key:
-                self._recent.appendleft(f"{label} {time.strftime('%H:%M:%S')}")
-                self.recent_var.set("最近  " + "  ·  ".join(self._recent))
-        self._last_action_key = key
+        try:
+            self.window.update_idletasks()
+            user32 = ctypes.windll.user32
+            hwnd = int(self.window.winfo_id())
+            parent = int(user32.GetParent(hwnd))
+            if parent:
+                hwnd = parent
+            style = int(user32.GetWindowLongW(hwnd, -20))
+            style |= 0x00000080  # WS_EX_TOOLWINDOW
+            style |= 0x08000000  # WS_EX_NOACTIVATE
+            if self.click_through:
+                style |= 0x00080000  # WS_EX_LAYERED
+                style |= 0x00000020  # WS_EX_TRANSPARENT
+            else:
+                style &= ~0x00000020
+            user32.SetWindowLongW(hwnd, -20, style)
+            user32.SetWindowPos(
+                hwnd,
+                -1,
+                0,
+                0,
+                0,
+                0,
+                0x0073,  # NOMOVE | NOSIZE | NOACTIVATE | FRAMECHANGED
+            )
+        except (tk.TclError, OSError, AttributeError):
+            pass
+
+    def _schedule_animation(self) -> None:
+        if self._destroyed or self._animation_after is not None:
+            return
+        self._animation_after = self.window.after(
+            self.ANIMATION_TICK_MS,
+            self._animate,
+        )
+
+    def _animate(self) -> None:
+        self._animation_after = None
+        if self._destroyed:
+            return
+        state_id, frame_index, _changed = self.animation.snapshot()
+        rendered = (state_id, frame_index)
+        if rendered != self._last_rendered:
+            photo = self._photo_frames[state_id][frame_index]
+            self._current_photo = photo
+            self.canvas.itemconfigure(self.pet_item, image=photo)
+            self._last_rendered = rendered
+        if state_id != self._last_status_state:
+            self._render_status(state_id)
+        self._schedule_animation()
+
+    def _render_status(self, state_id: str) -> None:
+        label, detail, color = self._status_by_state[state_id]
+        self.canvas.itemconfigure(self.command_text, text=label, fill=color)
+        self.canvas.itemconfigure(self.detail_text, text=detail)
+        self.canvas.itemconfigure(self.status_dot, fill=color)
+        self.canvas.itemconfigure(self.bubble, outline=color)
+        self._last_status_state = state_id
 
     def show(self) -> None:
         self.window.deiconify()
+        self.set_click_through(self.click_through)
         self._force_topmost()
         self._schedule_topmost_guard()
+        self._schedule_animation()
 
     def hide(self) -> None:
         if self._topmost_after is not None:
@@ -345,6 +429,13 @@ class CommandHud:
         self.window.withdraw()
 
     def destroy(self) -> None:
+        self._destroyed = True
+        if self._animation_after is not None:
+            try:
+                self.window.after_cancel(self._animation_after)
+            except tk.TclError:
+                pass
+            self._animation_after = None
         if self._topmost_after is not None:
             try:
                 self.window.after_cancel(self._topmost_after)
@@ -435,6 +526,8 @@ class HandPilotApp:
         self._quick_window: tk.Toplevel | None = None
         self._advanced_window: tk.Toplevel | None = None
         self._calibration_window: tk.Toplevel | None = None
+        self._settings_canvas: tk.Canvas | None = None
+        self._pet_settings_anchor: tk.Widget | None = None
         self._calibration_step_widgets: list[dict[str, tk.Widget]] = []
         self._calibration_progress_var: tk.DoubleVar | None = None
         self._calibration_title_var: tk.StringVar | None = None
@@ -501,6 +594,9 @@ class HandPilotApp:
             "command_hud_always": tk.BooleanVar(
                 value=bool(self.config["command_hud_always"])
             ),
+            "pet_click_through": tk.BooleanVar(
+                value=bool(self.config["pet_click_through"])
+            ),
         }
         self.advanced_vars: dict[str, tk.Variable] = {
             "y_gain": tk.DoubleVar(value=float(self.config["y_gain"])),
@@ -542,7 +638,11 @@ class HandPilotApp:
 
         self._configure_styles()
         self._build_ui()
-        self.command_hud = CommandHud(self.root, self._disable_command_hud)
+        self.command_hud = CommandHud(
+            self.root,
+            self._disable_command_hud,
+            click_through=bool(self.vars["pet_click_through"].get()),
+        )
         self._install_variable_feedback()
         self._bind_shortcuts()
         self.root.bind("<Configure>", self._on_root_resize, add="+")
@@ -634,16 +734,16 @@ class HandPilotApp:
         self.root.grid_rowconfigure(1, weight=1)
         self.root.grid_columnconfigure(0, weight=1)
 
-        self.header = tk.Frame(self.root, bg=COLORS["panel"], height=88)
+        self.header = tk.Frame(self.root, bg=COLORS["panel"], height=82)
         self.header.grid(row=0, column=0, sticky="ew")
         self.header.grid_propagate(False)
         self.header.grid_columnconfigure(1, weight=1)
 
         try:
-            icon_image = Image.open(resource_path("handpilot.png")).resize((44, 44))
+            icon_image = Image.open(resource_path("handpilot.png")).resize((40, 40))
             self.header_icon = ImageTk.PhotoImage(icon_image)
             tk.Label(self.header, image=self.header_icon, bg=COLORS["panel"]).grid(
-                row=0, column=0, padx=(22, 13), pady=18
+                row=0, column=0, padx=(20, 12), pady=17
             )
         except Exception:
             tk.Label(
@@ -652,20 +752,20 @@ class HandPilotApp:
                 font=("Segoe UI Emoji", 26),
                 bg=COLORS["panel"],
                 fg=COLORS["accent"],
-            ).grid(row=0, column=0, padx=(22, 13), pady=18)
+            ).grid(row=0, column=0, padx=(20, 12), pady=17)
 
         title_box = tk.Frame(self.header, bg=COLORS["panel"])
         title_box.grid(row=0, column=1, sticky="w")
         tk.Label(
             title_box,
             text="HandPilot",
-            font=(FONT_DISPLAY, 20),
+            font=(FONT_DISPLAY, 19),
             bg=COLORS["panel"],
             fg=COLORS["text"],
         ).pack(anchor="w")
         self.title_subtitle = tk.Label(
             title_box,
-            text="本地桌面手势控制 · 隐私优先",
+            text="本地手势控制  ·  画面不离开设备",
             font=(FONT_UI, 9),
             bg=COLORS["panel"],
             fg=COLORS["muted"],
@@ -676,12 +776,12 @@ class HandPilotApp:
             self.header,
             textvariable=self.status_var,
             font=(FONT_UI, 9, "bold"),
-            bg=COLORS["card_alt"],
+            bg=COLORS["accent_soft"],
             fg=COLORS["muted"],
-            padx=14,
-            pady=8,
+            padx=13,
+            pady=7,
         )
-        self.status_pill.grid(row=0, column=2, padx=(10, 8))
+        self.status_pill.grid(row=0, column=2, padx=(10, 7))
 
         self.settings_button = self._button(
             self.header,
@@ -691,7 +791,7 @@ class HandPilotApp:
             COLORS["text"],
             width=9,
         )
-        self.settings_button.grid(row=0, column=3, padx=4, pady=18)
+        self.settings_button.grid(row=0, column=3, padx=4, pady=16)
 
         self.primary_button = self._button(
             self.header,
@@ -699,9 +799,9 @@ class HandPilotApp:
             self.toggle_tracking,
             COLORS["accent"],
             "#06131d",
-            width=12,
+            width=11,
         )
-        self.primary_button.grid(row=0, column=4, padx=(4, 22), pady=18)
+        self.primary_button.grid(row=0, column=4, padx=(4, 20), pady=16)
 
         tk.Frame(self.root, bg=COLORS["line"], height=1).grid(
             row=0,
@@ -710,23 +810,23 @@ class HandPilotApp:
         )
 
         self.body = tk.Frame(self.root, bg=COLORS["bg"])
-        self.body.grid(row=1, column=0, sticky="nsew", padx=18, pady=16)
+        self.body.grid(row=1, column=0, sticky="nsew", padx=16, pady=14)
         self.body.grid_rowconfigure(0, weight=1)
         self.body.grid_columnconfigure(1, weight=1)
 
         self.motion_rail = tk.Frame(
             self.body,
             bg=COLORS["panel"],
-            width=218,
+            width=216,
             highlightthickness=1,
             highlightbackground=COLORS["line"],
         )
-        self.motion_rail.grid(row=0, column=0, sticky="nsw", padx=(0, 14))
+        self.motion_rail.grid(row=0, column=0, sticky="nsw", padx=(0, 12))
         self.motion_rail.pack_propagate(False)
         self._build_motion_rail(self.motion_rail)
 
         self.right = tk.Frame(self.body, bg=COLORS["bg"])
-        self.right.grid(row=0, column=1, sticky="nsew", padx=(0, 14))
+        self.right.grid(row=0, column=1, sticky="nsew", padx=(0, 12))
         self.right.grid_rowconfigure(0, weight=1)
         self.right.grid_columnconfigure(0, weight=1)
         self._build_preview(self.right)
@@ -734,7 +834,7 @@ class HandPilotApp:
         self.sidebar = tk.Frame(
             self.body,
             bg=COLORS["card"],
-            width=286,
+            width=300,
             highlightthickness=1,
             highlightbackground=COLORS["line"],
         )
@@ -745,21 +845,21 @@ class HandPilotApp:
     def _build_motion_rail(self, parent: tk.Frame) -> None:
         tk.Label(
             parent,
-            text="MOTION DECK",
+            text="GESTURE MAP",
             font=(FONT_MONO, 8, "bold"),
             bg=COLORS["panel"],
             fg=COLORS["accent"],
         ).pack(anchor="w", padx=16, pady=(16, 2))
         tk.Label(
             parent,
-            text="手势图谱",
+            text="手势控制",
             font=(FONT_UI, 14, "bold"),
             bg=COLORS["panel"],
             fg=COLORS["text"],
         ).pack(anchor="w", padx=16)
         tk.Label(
             parent,
-            text="点击手势节点可打开行为设置",
+            text="掌心负责定位，手指负责指令",
             font=(FONT_UI, 8),
             bg=COLORS["panel"],
             fg=COLORS["muted"],
@@ -768,7 +868,7 @@ class HandPilotApp:
         self.hand_map = tk.Canvas(
             parent,
             width=184,
-            height=248,
+            height=205,
             bg=COLORS["preview"],
             bd=0,
             highlightthickness=1,
@@ -778,11 +878,16 @@ class HandPilotApp:
         self.hand_map.pack(padx=16, fill="x")
         self._draw_hand_map()
 
-        active = tk.Frame(parent, bg=COLORS["card_alt"])
+        active = tk.Frame(
+            parent,
+            bg=COLORS["card_alt"],
+            highlightthickness=1,
+            highlightbackground=COLORS["accent_dark"],
+        )
         active.pack(fill="x", padx=16, pady=12)
         tk.Label(
             active,
-            text="当前信号",
+            text="当前输入",
             font=(FONT_UI, 8),
             bg=COLORS["card_alt"],
             fg=COLORS["muted"],
@@ -814,52 +919,52 @@ class HandPilotApp:
             ("scroll", "滚轮", "握拳", COLORS["warning"]),
             ("desktop", "桌面", "握拳横滑", COLORS["danger"]),
         ):
-            row = tk.Frame(list_frame, bg=COLORS["panel"])
+            row = tk.Frame(list_frame, bg=COLORS["card"])
             row.pack(fill="x", pady=2)
             dot = tk.Label(
                 row,
                 text="●",
                 font=(FONT_UI, 8),
-                bg=COLORS["panel"],
+                bg=COLORS["card"],
                 fg=COLORS["line"],
             )
-            dot.pack(side="left")
+            dot.pack(side="left", padx=(8, 0), pady=4)
             name = tk.Label(
                 row,
                 text=label,
                 font=(FONT_UI, 8, "bold"),
-                bg=COLORS["panel"],
+                bg=COLORS["card"],
                 fg=COLORS["muted"],
             )
-            name.pack(side="left", padx=(6, 0))
+            name.pack(side="left", padx=(6, 0), pady=4)
             tk.Label(
                 row,
                 text=shortcut,
                 font=(FONT_UI, 7),
-                bg=COLORS["panel"],
+                bg=COLORS["card"],
                 fg=COLORS["subtle"],
-            ).pack(side="right")
+            ).pack(side="right", padx=(0, 8), pady=4)
             self._gesture_rows[key] = (dot, name)
             dot._handpilot_active_color = color  # type: ignore[attr-defined]
 
     def _draw_hand_map(self) -> None:
         canvas = self.hand_map
         canvas.delete("all")
-        for radius in (36, 62, 86):
+        for radius in (30, 52, 72):
             canvas.create_oval(
                 92 - radius,
-                132 - radius,
+                110 - radius,
                 92 + radius,
-                132 + radius,
+                110 + radius,
                 outline=COLORS["line"],
             )
-        canvas.create_rectangle(69, 185, 115, 236, fill=COLORS["card_alt"], outline="")
-        canvas.create_oval(49, 88, 135, 205, fill=COLORS["card_alt"], outline=COLORS["line"], width=2)
+        canvas.create_rectangle(72, 153, 112, 195, fill=COLORS["card_alt"], outline="")
+        canvas.create_oval(52, 73, 132, 165, fill=COLORS["card_alt"], outline=COLORS["line"], width=2)
         fingers = {
-            "index": (66, 105, 58, 34, COLORS["success"]),
-            "middle": (86, 98, 84, 20, "#bca6ff"),
-            "ring": (106, 102, 110, 32, COLORS["danger"]),
-            "pinky": (124, 118, 139, 55, COLORS["warning"]),
+            "index": (68, 88, 60, 28, COLORS["success"]),
+            "middle": (86, 82, 84, 17, "#bca6ff"),
+            "ring": (104, 85, 108, 27, COLORS["danger"]),
+            "pinky": (121, 99, 136, 48, COLORS["warning"]),
         }
         node_map = {"index": "left", "middle": "right", "ring": "desktop", "pinky": "scroll"}
         for finger, (x1, y1, x2, y2, color) in fingers.items():
@@ -869,10 +974,10 @@ class HandPilotApp:
             self._gesture_nodes.setdefault(tag, tuple())
             self._gesture_nodes[tag] = self._gesture_nodes[tag] + (node,)
             canvas.tag_bind(tag, "<Button-1>", lambda _event: self.show_advanced())
-        palm = canvas.create_oval(79, 130, 105, 156, fill=COLORS["preview"], outline=COLORS["accent"], width=2, tags=("move", "gesture_node"))
+        palm = canvas.create_oval(80, 112, 104, 136, fill=COLORS["preview"], outline=COLORS["accent"], width=2, tags=("move", "gesture_node"))
         self._gesture_nodes["move"] = (palm,)
         canvas.tag_bind("move", "<Button-1>", lambda _event: self.show_advanced())
-        canvas.create_text(92, 220, text="PALM CORE", fill=COLORS["subtle"], font=(FONT_MONO, 7, "bold"))
+        canvas.create_text(92, 188, text="PALM CORE", fill=COLORS["subtle"], font=(FONT_MONO, 7, "bold"))
 
     def _build_sidebar(self, parent: tk.Frame, *, modal: bool = False) -> None:
         shell = tk.Frame(parent, bg=COLORS["card"])
@@ -881,17 +986,17 @@ class HandPilotApp:
         shell.grid_columnconfigure(0, weight=1)
 
         heading = tk.Frame(shell, bg=COLORS["card"])
-        heading.grid(row=0, column=0, columnspan=2, sticky="ew", padx=20, pady=(20, 12))
+        heading.grid(row=0, column=0, columnspan=2, sticky="ew", padx=20, pady=(18, 12))
         tk.Label(
             heading,
-            text="控制设置",
-            font=(FONT_UI, 14, "bold"),
+            text="快速设置",
+            font=(FONT_UI, 15, "bold"),
             bg=COLORS["card"],
             fg=COLORS["text"],
         ).pack(anchor="w")
         tk.Label(
             heading,
-            text="常用参数会即时生效，保存后在下次启动时继续使用。",
+            text="调整立即生效，保存后下次启动继续使用。",
             wraplength=260 if modal else 245,
             justify="left",
             font=(FONT_UI, 9),
@@ -914,6 +1019,8 @@ class HandPilotApp:
         canvas.configure(yscrollcommand=scrollbar.set)
         canvas.grid(row=1, column=0, sticky="nsew", padx=(20, 0))
         scrollbar.grid(row=1, column=1, sticky="ns", padx=(4, 8))
+        if not modal:
+            self._settings_canvas = canvas
         content = tk.Frame(canvas, bg=COLORS["card"])
         content_id = canvas.create_window((0, 0), window=content, anchor="nw")
         content.bind(
@@ -956,11 +1063,12 @@ class HandPilotApp:
 
         self._slider(
             content,
-            "移动速度",
+            "光标速度",
             self.vars["sensitivity"],
             1.0,
             10.0,
             "{:.1f}",
+            hint="控制掌心移动对应的光标幅度",
             on_change=lambda value: self._apply_live_value(
                 "sensitivity",
                 value,
@@ -968,11 +1076,12 @@ class HandPilotApp:
         )
         self._slider(
             content,
-            "腕转横移灵敏度",
+            "腕转微调",
             self.vars["rotation_sensitivity"],
             0.0,
             10.0,
             "{:.1f}",
+            hint="掌心静止时，用手腕左右精细定位",
             on_change=lambda value: self._apply_live_value(
                 "rotation_sensitivity",
                 value,
@@ -980,11 +1089,12 @@ class HandPilotApp:
         )
         self._slider(
             content,
-            "平滑程度",
+            "稳定程度",
             self.vars["smoothing"],
             0.0,
             0.90,
             "{:.2f}",
+            hint="数值越高越稳定，跟随会稍慢",
             on_change=lambda value: self._apply_live_value(
                 "smoothing",
                 value,
@@ -992,41 +1102,79 @@ class HandPilotApp:
         )
         self._slider(
             content,
-            "点击灵敏度",
+            "点击触发",
             self.vars["click_sensitivity"],
             1.0,
             10.0,
             "{:.1f}",
+            hint="数值越高，食指短按越容易触发",
             on_change=self._apply_click_sensitivity,
         )
         self._slider(
             content,
-            "握拳滚轮灵敏度",
+            "滚轮速度",
             self.vars["fist_scroll_sensitivity"],
             1.0,
             10.0,
             "{:.1f}",
+            hint="握拳上下移动时的滚动强度",
             on_change=self._apply_fist_scroll_sensitivity,
         )
 
         divider = tk.Frame(content, bg=COLORS["line"], height=1)
         divider.pack(fill="x", pady=(12, 14))
 
-        self._section_label(content, "启动与预览")
+        self._section_label(content, "启动")
         self._check(content, "启动软件后自动开启控制", self.vars["auto_start_tracking"])
         self._check(content, "关闭窗口时最小化到托盘", self.vars["minimize_to_tray"])
+
+        self._section_label(content, "Mobi 悬浮宠物")
+        pet_intro = tk.Label(
+            content,
+            text=(
+                "默认在主窗口最小化后出现；开启“主窗口打开时显示”"
+                "可以立即预览。"
+            ),
+            wraplength=220 if modal else 190,
+            justify="left",
+            anchor="w",
+            font=(FONT_UI, 8),
+            bg=COLORS["card"],
+            fg=COLORS["subtle"],
+        )
+        pet_intro.pack(fill="x", pady=(4, 7))
+        if not modal:
+            self._pet_settings_anchor = pet_intro
         self._check(
             content,
-            "启用指令悬浮窗（最小化时显示）",
+            "启用 Mobi 悬浮宠物",
             self.vars["command_hud_enabled"],
             command=self._apply_command_hud_setting,
         )
         self._check(
             content,
-            "主窗口打开时也显示悬浮窗",
+            "主窗口打开时显示",
             self.vars["command_hud_always"],
             command=self._apply_command_hud_setting,
         )
+        self._check(
+            content,
+            "鼠标穿透（不遮挡下方点击）",
+            self.vars["pet_click_through"],
+            command=self._apply_command_hud_setting,
+        )
+        tk.Label(
+            content,
+            text="关闭鼠标穿透后，可以拖动 Mobi，右键可关闭。",
+            wraplength=220 if modal else 190,
+            justify="left",
+            anchor="w",
+            font=(FONT_UI, 7),
+            bg=COLORS["card"],
+            fg=COLORS["subtle"],
+        ).pack(fill="x", pady=(3, 10))
+
+        self._section_label(content, "预览")
         self._check(content, "预览中显示手部关键点", self.vars["show_landmarks"])
         self._check(content, "登录 Windows 时启动", self.vars["startup"])
 
@@ -1102,26 +1250,35 @@ class HandPilotApp:
             highlightbackground=COLORS["line"],
         )
         preview_card.grid(row=0, column=0, sticky="nsew")
-        preview_card.grid_rowconfigure(1, weight=1)
+        preview_card.grid_rowconfigure(2, weight=1)
         preview_card.grid_columnconfigure(0, weight=1)
 
         preview_header = tk.Frame(preview_card, bg=COLORS["panel"])
-        preview_header.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 10))
+        preview_header.grid(row=0, column=0, sticky="ew", padx=18, pady=(13, 8))
         preview_header.grid_columnconfigure(0, weight=1)
+        title_stack = tk.Frame(preview_header, bg=COLORS["panel"])
+        title_stack.grid(row=0, column=0, sticky="w")
         tk.Label(
-            preview_header,
+            title_stack,
             text="实时预览",
-            font=(FONT_UI, 13, "bold"),
+            font=(FONT_UI, 14, "bold"),
             bg=COLORS["panel"],
             fg=COLORS["text"],
-        ).grid(row=0, column=0, sticky="w")
+        ).pack(anchor="w")
+        tk.Label(
+            title_stack,
+            text="掌心定位与动作反馈",
+            font=(FONT_UI, 8),
+            bg=COLORS["panel"],
+            fg=COLORS["subtle"],
+        ).pack(anchor="w", pady=(1, 0))
         calibration_button = self._button(
             preview_header,
-            "个性化校准",
+            "重新校准",
             self.start_adaptive_calibration,
-            COLORS["accent_dark"],
-            COLORS["text"],
-            width=10,
+            COLORS["accent_soft"],
+            COLORS["accent"],
+            width=9,
         )
         calibration_button.grid(row=0, column=1, padx=(8, 4))
         reset_button = self._button(
@@ -1141,26 +1298,36 @@ class HandPilotApp:
             COLORS["text"],
             width=7,
         )
-        trace_button.grid(row=0, column=3, padx=(4, 12))
+        trace_button.grid(row=0, column=3, padx=(4, 0))
         self._tracking_only_buttons.extend((reset_button, trace_button))
         self._set_tracking_actions_enabled(False)
+
+        preview_meta = tk.Frame(preview_card, bg=COLORS["card"])
+        preview_meta.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 8))
         tk.Label(
-            preview_header,
+            preview_meta,
+            text="●  LOCAL VISION",
+            font=(FONT_MONO, 8, "bold"),
+            bg=COLORS["card"],
+            fg=COLORS["success"],
+        ).pack(side="left", padx=(12, 14), pady=6)
+        tk.Label(
+            preview_meta,
             textvariable=self.camera_var,
             font=(FONT_UI, 8),
-            bg=COLORS["panel"],
+            bg=COLORS["card"],
             fg=COLORS["muted"],
-        ).grid(row=0, column=4, padx=(8, 18))
+        ).pack(side="left", pady=6)
         tk.Label(
-            preview_header,
+            preview_meta,
             textvariable=self.fps_var,
             font=(FONT_MONO, 9),
-            bg=COLORS["panel"],
+            bg=COLORS["card"],
             fg=COLORS["success"],
-        ).grid(row=0, column=5)
+        ).pack(side="right", padx=12, pady=6)
 
         self.preview_stage = tk.Frame(preview_card, bg=COLORS["preview"])
-        self.preview_stage.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 14))
+        self.preview_stage.grid(row=2, column=0, sticky="nsew", padx=16, pady=(0, 14))
         self.preview_stage.grid_rowconfigure(0, weight=1)
         self.preview_stage.grid_columnconfigure(0, weight=1)
         self.idle_canvas = tk.Canvas(
@@ -1184,19 +1351,19 @@ class HandPilotApp:
         self._show_idle_preview()
 
         hint_section = tk.Frame(parent, bg=COLORS["bg"])
-        hint_section.grid(row=1, column=0, sticky="ew", pady=(14, 0))
+        hint_section.grid(row=1, column=0, sticky="ew", pady=(12, 0))
         hint_header = tk.Frame(hint_section, bg=COLORS["bg"])
         hint_header.pack(fill="x", pady=(0, 8))
         tk.Label(
             hint_header,
-            text="最近信号",
+            text="最近动作",
             font=(FONT_UI, 10, "bold"),
             bg=COLORS["bg"],
             fg=COLORS["text"],
         ).pack(side="left")
         tk.Label(
             hint_header,
-            text="F8 轨迹  ·  Ctrl+Alt+D 桌面 / 返回",
+            text="F8 保存轨迹   ·   Ctrl+Alt+D 桌面 / 返回",
             font=(FONT_UI, 8),
             bg=COLORS["bg"],
             fg=COLORS["subtle"],
@@ -1214,7 +1381,7 @@ class HandPilotApp:
                 hints,
                 bg=COLORS["card"],
                 highlightthickness=1,
-                highlightbackground=COLORS["line"],
+                highlightbackground=COLORS["line_soft"],
             )
             card.grid(
                 row=row,
@@ -1230,7 +1397,7 @@ class HandPilotApp:
                 bg=COLORS["card"],
                 fg=color,
             )
-            title_label.pack(anchor="w", padx=12, pady=(9, 1))
+            title_label.pack(anchor="w", padx=12, pady=(8, 1))
             detail_label = tk.Label(
                 card,
                 text=detail,
@@ -1240,7 +1407,7 @@ class HandPilotApp:
                 bg=COLORS["card"],
                 fg=COLORS["muted"],
             )
-            detail_label.pack(anchor="w", padx=12, pady=(0, 9))
+            detail_label.pack(anchor="w", padx=12, pady=(0, 8))
             self._timeline_labels.append((title_label, detail_label))
 
     def _show_idle_preview(self) -> None:
@@ -1254,16 +1421,22 @@ class HandPilotApp:
     def _draw_idle_stage(self, event: tk.Event) -> None:
         canvas = self.idle_canvas
         width = max(320, int(event.width))
-        height = max(260, int(event.height))
+        height = max(220, int(event.height))
+        scale = min(1.0, max(0.68, min(width / 700.0, height / 420.0)))
         canvas.delete("all")
-        for x in range(0, width, 36):
-            canvas.create_line(x, 0, x, height, fill="#0d1828")
-        for y in range(0, height, 36):
-            canvas.create_line(0, y, width, y, fill="#0d1828")
+        grid = max(28, int(38 * scale))
+        for x in range(0, width, grid):
+            canvas.create_line(x, 0, x, height, fill=COLORS["line_soft"])
+        for y in range(0, height, grid):
+            canvas.create_line(0, y, width, y, fill=COLORS["line_soft"])
 
         center_x = width // 2
-        center_y = max(100, height // 2 - 26)
-        for radius, color in ((92, COLORS["line"]), (126, "#18304a"), (160, "#102238")):
+        center_y = max(int(92 * scale), height // 2 - int(20 * scale))
+        for radius, color in (
+            (int(88 * scale), COLORS["line"]),
+            (int(120 * scale), COLORS["accent_soft"]),
+            (int(152 * scale), COLORS["line_soft"]),
+        ):
             canvas.create_oval(
                 center_x - radius,
                 center_y - radius,
@@ -1272,75 +1445,76 @@ class HandPilotApp:
                 outline=color,
             )
         canvas.create_arc(
-            center_x - 150,
-            center_y - 150,
-            center_x + 150,
-            center_y + 150,
+            center_x - int(144 * scale),
+            center_y - int(144 * scale),
+            center_x + int(144 * scale),
+            center_y + int(144 * scale),
             start=18,
             extent=118,
             style="arc",
             outline=COLORS["accent"],
-            width=3,
+            width=max(2, int(3 * scale)),
         )
         canvas.create_arc(
-            center_x - 116,
-            center_y - 116,
-            center_x + 116,
-            center_y + 116,
+            center_x - int(112 * scale),
+            center_y - int(112 * scale),
+            center_x + int(112 * scale),
+            center_y + int(112 * scale),
             start=205,
             extent=92,
             style="arc",
-            outline="#ff9fd6",
+            outline=COLORS["danger"],
             width=2,
         )
 
-        palm_y = center_y + 28
+        palm_y = center_y + int(24 * scale)
         canvas.create_rectangle(
-            center_x - 28,
-            palm_y + 48,
-            center_x + 28,
-            palm_y + 78,
+            center_x - int(27 * scale),
+            palm_y + int(43 * scale),
+            center_x + int(27 * scale),
+            palm_y + int(70 * scale),
             fill=COLORS["card_alt"],
             outline="",
         )
         canvas.create_oval(
-            center_x - 58,
-            palm_y - 34,
-            center_x + 58,
-            palm_y + 76,
+            center_x - int(54 * scale),
+            palm_y - int(31 * scale),
+            center_x + int(54 * scale),
+            palm_y + int(68 * scale),
             fill=COLORS["card_alt"],
             outline=COLORS["accent_dark"],
             width=2,
         )
         for offset, length, color in (
-            (-40, 102, COLORS["success"]),
-            (-14, 122, "#ff9fd6"),
-            (14, 112, "#bca6ff"),
-            (40, 86, COLORS["warning"]),
+            (-38, 94, COLORS["success"]),
+            (-13, 112, COLORS["danger"]),
+            (13, 103, "#bca6ff"),
+            (38, 80, COLORS["warning"]),
         ):
-            tip_y = palm_y - length
+            finger_x = center_x + int(offset * scale)
+            tip_y = palm_y - int(length * scale)
             canvas.create_line(
-                center_x + offset,
-                palm_y - 10,
-                center_x + offset,
+                finger_x,
+                palm_y - int(8 * scale),
+                finger_x,
                 tip_y,
                 fill=COLORS["card_alt"],
-                width=22,
+                width=max(13, int(20 * scale)),
                 capstyle="round",
             )
             canvas.create_oval(
-                center_x + offset - 5,
-                tip_y - 5,
-                center_x + offset + 5,
-                tip_y + 5,
+                finger_x - max(4, int(5 * scale)),
+                tip_y - max(4, int(5 * scale)),
+                finger_x + max(4, int(5 * scale)),
+                tip_y + max(4, int(5 * scale)),
                 fill=color,
                 outline="",
             )
         canvas.create_oval(
-            center_x - 8,
-            palm_y + 8,
-            center_x + 8,
-            palm_y + 24,
+            center_x - int(8 * scale),
+            palm_y + int(7 * scale),
+            center_x + int(8 * scale),
+            palm_y + int(23 * scale),
             fill=COLORS["preview"],
             outline=COLORS["accent"],
             width=2,
@@ -1349,23 +1523,23 @@ class HandPilotApp:
             18,
             18,
             anchor="nw",
-            text="LOCAL VISION  /  READY",
+            text="READY  /  CAMERA STANDBY",
             fill=COLORS["accent"],
             font=(FONT_MONO, 8, "bold"),
         )
         canvas.create_text(
             center_x,
-            height - 42,
-            text="把手掌放入画面，开始你的手势控制",
+            height - int(38 * scale),
+            text="把手掌放入画面，开始手势控制",
             fill=COLORS["text"],
-            font=(FONT_UI, 11, "bold"),
+            font=(FONT_UI, max(9, int(11 * scale)), "bold"),
         )
         canvas.create_text(
             center_x,
-            height - 20,
-            text="摄像头画面与识别数据只在本机处理",
+            height - int(18 * scale),
+            text="摄像头画面与识别数据仅在本机处理",
             fill=COLORS["muted"],
-            font=(FONT_UI, 8),
+            font=(FONT_UI, max(7, int(8 * scale))),
         )
 
     def _gesture_from_status(self, text: str) -> tuple[str, str, str] | None:
@@ -1397,6 +1571,17 @@ class HandPilotApp:
     @staticmethod
     def _command_from_status(text: str) -> tuple[str, str, str, str] | None:
         value = text.lower()
+        if (
+            "show desk hand" in value
+            or "等待手掌进入画面" in text
+            or "请把手掌放入画面" in text
+        ):
+            return (
+                "tracking_lost",
+                "等待手掌",
+                "把手掌放回摄像头画面",
+                COLORS["warning"],
+            )
         if "手已抬起" in text:
             return "reposition", "抬手重定位", "移动后重新放到桌面", COLORS["accent"]
         if "正在落桌" in text:
@@ -1456,6 +1641,7 @@ class HandPilotApp:
             always=bool(self.vars["command_hud_always"].get()),
             root_state=root_state,
         )
+        hud.set_click_through(bool(self.vars["pet_click_through"].get()))
         if should_show:
             hud.show()
         else:
@@ -1519,8 +1705,12 @@ class HandPilotApp:
             text=text.upper(),
             font=(FONT_UI, 8, "bold"),
             bg=background,
-            fg=COLORS["subtle"],
-        ).pack(anchor="w", pady=(0, 3))
+            fg=COLORS["accent"],
+        ).pack(anchor="w", pady=(0, 5))
+        tk.Frame(parent, bg=COLORS["line_soft"], height=1).pack(
+            fill="x",
+            pady=(0, 8),
+        )
 
     def _slider(
         self,
@@ -1530,25 +1720,39 @@ class HandPilotApp:
         minimum: float,
         maximum: float,
         fmt: str,
+        hint: str | None = None,
         on_change=None,
     ) -> None:
-        header = tk.Frame(parent, bg=COLORS["card"])
+        background = str(parent.cget("bg"))
+        header = tk.Frame(parent, bg=background)
         header.pack(fill="x", pady=(3, 0))
         tk.Label(
             header,
             text=label,
             font=(FONT_UI, 9),
-            bg=COLORS["card"],
+            bg=background,
             fg=COLORS["text"],
         ).pack(side="left")
         value_label = tk.Label(
             header,
             text=fmt.format(variable.get()),
             font=(FONT_MONO, 9, "bold"),
-            bg=COLORS["card"],
+            bg=COLORS["accent_soft"],
             fg=COLORS["accent"],
+            padx=7,
+            pady=2,
         )
         value_label.pack(side="right")
+
+        if hint:
+            tk.Label(
+                parent,
+                text=hint,
+                font=(FONT_UI, 7),
+                bg=background,
+                fg=COLORS["subtle"],
+                anchor="w",
+            ).pack(fill="x", pady=(1, 1))
 
         def update_value(value: str) -> None:
             value_label.configure(text=fmt.format(float(value)))
@@ -1564,7 +1768,7 @@ class HandPilotApp:
             style="HandPilot.Horizontal.TScale",
             takefocus=True,
         )
-        scale.pack(fill="x", pady=(4, 9))
+        scale.pack(fill="x", pady=(3, 10))
 
     def _check(
         self,
@@ -1574,28 +1778,95 @@ class HandPilotApp:
         *,
         command=None,
     ) -> None:
-        background = str(parent.cget("bg"))
-        check = tk.Checkbutton(
+        row = tk.Frame(
             parent,
+            bg=COLORS["card_alt"],
+            highlightthickness=1,
+            highlightbackground=COLORS["line"],
+            cursor="hand2",
+            takefocus=False,
+        )
+        row.pack(fill="x", pady=3)
+        row.grid_columnconfigure(0, weight=1)
+        label = tk.Label(
+            row,
             text=text,
-            variable=variable,
-            command=command,
-            bg=background,
+            bg=COLORS["card_alt"],
             fg=COLORS["text"],
-            activebackground=background,
-            activeforeground=COLORS["text"],
-            selectcolor=COLORS["card_alt"],
             font=(FONT_UI, 9),
+            justify="left",
+            anchor="w",
+            bd=0,
+            cursor="hand2",
+        )
+        label.grid(row=0, column=0, sticky="ew", padx=(10, 6), pady=8)
+        toggle = tk.Button(
+            row,
+            width=6,
+            relief="flat",
             bd=0,
             cursor="hand2",
             takefocus=True,
             highlightthickness=2,
-            highlightbackground=background,
+            highlightbackground=COLORS["card_alt"],
             highlightcolor=COLORS["focus"],
-            padx=2,
-            pady=2,
+            font=(FONT_UI, 8, "bold"),
+            padx=5,
+            pady=4,
         )
-        check.pack(anchor="w", fill="x", pady=2)
+        toggle.grid(row=0, column=1, sticky="e", padx=(0, 8), pady=6)
+
+        def render(*_args) -> None:
+            try:
+                enabled = bool(variable.get())
+                if not row.winfo_exists():
+                    return
+                toggle.configure(
+                    text="已开启" if enabled else "已关闭",
+                    bg=COLORS["success_soft"] if enabled else COLORS["card"],
+                    fg=COLORS["success"] if enabled else COLORS["muted"],
+                    activebackground=(
+                        COLORS["accent_soft"] if enabled else COLORS["card_hover"]
+                    ),
+                    activeforeground=(
+                        COLORS["success"] if enabled else COLORS["text"]
+                    ),
+                )
+                row.configure(
+                    highlightbackground=(
+                        COLORS["accent_dark"] if enabled else COLORS["line"]
+                    )
+                )
+            except tk.TclError:
+                pass
+
+        def toggle_value(_event=None) -> str:
+            variable.set(not bool(variable.get()))
+            if command is not None:
+                command()
+            return "break"
+
+        toggle.configure(command=toggle_value)
+        row.bind("<Button-1>", toggle_value)
+        label.bind("<Button-1>", toggle_value)
+        row.bind(
+            "<Configure>",
+            lambda event: label.configure(
+                wraplength=max(110, int(event.width) - 92)
+            ),
+        )
+        trace_name = variable.trace_add("write", render)
+
+        def remove_trace(event) -> None:
+            if event.widget is not row:
+                return
+            try:
+                variable.trace_remove("write", trace_name)
+            except tk.TclError:
+                pass
+
+        row.bind("<Destroy>", remove_trace, add="+")
+        render()
 
     def _button(
         self,
@@ -1741,7 +2012,7 @@ class HandPilotApp:
             self.body.grid_columnconfigure(0, weight=1)
             self.body.grid_columnconfigure(1, weight=0)
             self.body.grid_columnconfigure(2, weight=0)
-            self.title_subtitle.configure(text="Motion Deck · 本地手势控制")
+            self.title_subtitle.configure(text="本地控制  ·  紧凑视图")
         elif mode == "wide":
             self.motion_rail.grid_remove()
             self.body.grid_columnconfigure(0, weight=0)
@@ -1749,15 +2020,15 @@ class HandPilotApp:
             self.body.grid_columnconfigure(2, weight=0)
             self.sidebar.grid(row=0, column=0, sticky="nsw", padx=(0, 18))
             self.right.grid_configure(row=0, column=1, padx=0)
-            self.title_subtitle.configure(text="Motion Deck · 状态优先 · 隐私优先")
+            self.title_subtitle.configure(text="状态优先  ·  画面不离开设备")
         else:
             self.body.grid_columnconfigure(0, weight=0)
             self.body.grid_columnconfigure(1, weight=1)
             self.body.grid_columnconfigure(2, weight=0)
-            self.motion_rail.grid(row=0, column=0, sticky="nsw", padx=(0, 14))
-            self.right.grid_configure(row=0, column=1, padx=(0, 14))
+            self.motion_rail.grid(row=0, column=0, sticky="nsw", padx=(0, 12))
+            self.right.grid_configure(row=0, column=1, padx=(0, 12))
             self.sidebar.grid(row=0, column=2, sticky="nse", padx=0)
-            self.title_subtitle.configure(text="Motion Deck · 实时手势驾驶舱")
+            self.title_subtitle.configure(text="实时手势控制台  ·  本地处理")
 
     def _position_child(self, window: tk.Toplevel) -> None:
         self.root.update_idletasks()
@@ -1786,8 +2057,9 @@ class HandPilotApp:
         window = tk.Toplevel(self.root)
         self._quick_window = window
         window.title("HandPilot 控制设置")
-        window.geometry("430x720")
-        window.resizable(False, False)
+        window.geometry("460x740")
+        window.minsize(420, 620)
+        window.resizable(True, True)
         window.configure(bg=COLORS["card"])
         window.transient(self.root)
         window.grab_set()
@@ -1827,6 +2099,7 @@ class HandPilotApp:
         config["minimize_to_tray"] = bool(self.vars["minimize_to_tray"].get())
         config["command_hud_enabled"] = bool(self.vars["command_hud_enabled"].get())
         config["command_hud_always"] = bool(self.vars["command_hud_always"].get())
+        config["pet_click_through"] = bool(self.vars["pet_click_through"].get())
         config["show_landmarks"] = bool(self.vars["show_landmarks"].get())
         for key in (
             "enable_left_click",
@@ -1938,7 +2211,7 @@ class HandPilotApp:
         window = tk.Toplevel(self.root)
         self._calibration_window = window
         window.title("HandPilot 个性化校准")
-        window.geometry("620x720")
+        window.geometry("680x740")
         window.resizable(False, False)
         window.configure(bg=COLORS["bg"])
         window.transient(self.root)
@@ -1951,35 +2224,49 @@ class HandPilotApp:
             pass
 
         header = tk.Frame(window, bg=COLORS["bg"])
-        header.pack(fill="x", padx=28, pady=(18, 10))
+        header.pack(fill="x", padx=30, pady=(20, 12))
+        header.grid_columnconfigure(0, weight=1)
+        title_stack = tk.Frame(header, bg=COLORS["bg"])
+        title_stack.grid(row=0, column=0, sticky="w")
         tk.Label(
-            header,
+            title_stack,
             text="个性化校准",
-            font=(FONT_UI, 18, "bold"),
+            font=(FONT_UI, 19, "bold"),
             bg=COLORS["bg"],
             fg=COLORS["text"],
         ).pack(anchor="w")
         tk.Label(
-            header,
+            title_stack,
             text="动作达标后由你确认下一步；全程仅在本机处理。",
             font=(FONT_UI, 9),
             bg=COLORS["bg"],
             fg=COLORS["muted"],
         ).pack(anchor="w", pady=(5, 0))
+        tk.Label(
+            header,
+            text="约 2–3 分钟",
+            font=(FONT_UI, 8, "bold"),
+            bg=COLORS["accent_soft"],
+            fg=COLORS["accent"],
+            padx=10,
+            pady=5,
+        ).grid(row=0, column=1, sticky="ne")
 
         steps = tk.Frame(window, bg=COLORS["bg"])
-        steps.pack(fill="x", padx=28)
-        for number, title, detail in (
+        steps.pack(fill="x", padx=30)
+        for step_index, (number, title, detail) in enumerate((
             ("01", "保持手掌静止约 3 秒", "采集更完整的自然抖动，生成死区与平滑参数"),
             ("02", "贴桌左右往返两轮", "使用较大幅度，学习横向范围与桌面平面"),
             ("03", "贴桌上下往返两轮", "使用较大幅度，学习斜拍补偿与远近尺寸变化"),
             ("04", "抬起并重新放下三次", "正常抬起、挪动、落桌，学习你的离桌特征"),
-        ):
+        )):
             row = tk.Frame(
                 steps,
                 bg=COLORS["card"],
                 highlightthickness=1,
-                highlightbackground=COLORS["line"],
+                highlightbackground=(
+                    COLORS["accent_dark"] if step_index == 0 else COLORS["line"]
+                ),
             )
             row.pack(fill="x", pady=3)
             number_label = tk.Label(
@@ -1987,7 +2274,7 @@ class HandPilotApp:
                 text=number,
                 font=(FONT_MONO, 10, "bold"),
                 bg=COLORS["card_alt"],
-                fg=COLORS["subtle"],
+                fg=COLORS["accent"] if step_index == 0 else COLORS["subtle"],
                 padx=12,
                 pady=8,
             )
@@ -1999,7 +2286,7 @@ class HandPilotApp:
                 text=title,
                 font=(FONT_UI, 10, "bold"),
                 bg=COLORS["card"],
-                fg=COLORS["muted"],
+                fg=COLORS["text"] if step_index == 0 else COLORS["muted"],
             )
             title_label.pack(anchor="w")
             detail_label = tk.Label(
@@ -2026,7 +2313,7 @@ class HandPilotApp:
             highlightthickness=1,
             highlightbackground=COLORS["line"],
         )
-        live.pack(fill="x", padx=28, pady=(12, 0))
+        live.pack(fill="x", padx=30, pady=(14, 0))
         self._calibration_title_var = tk.StringVar(value="准备开始")
         self._calibration_instruction_var = tk.StringVar(
             value="将手掌放入画面，然后点击“开始第一步”"
@@ -2066,7 +2353,7 @@ class HandPilotApp:
         ).pack(anchor="w", padx=16, pady=(0, 12))
 
         actions = tk.Frame(window, bg=COLORS["bg"])
-        actions.pack(fill="x", padx=28, pady=(12, 14))
+        actions.pack(fill="x", padx=30, pady=(14, 16))
 
         def close_window() -> None:
             self._close_calibration_window(cancel=True)
@@ -2398,10 +2685,10 @@ class HandPilotApp:
     def _set_status(self, text: str, tone: str) -> None:
         self.status_var.set(f"● {text}")
         palette = {
-            "success": (COLORS["success"], "#08221a"),
-            "warning": (COLORS["warning"], "#2a1b06"),
-            "danger": (COLORS["danger"], "#2c0a0f"),
-            "muted": (COLORS["muted"], COLORS["card_alt"]),
+            "success": (COLORS["success"], COLORS["success_soft"]),
+            "warning": (COLORS["warning"], "#30240f"),
+            "danger": (COLORS["danger"], COLORS["danger_soft"]),
+            "muted": (COLORS["muted"], COLORS["accent_soft"]),
         }
         fg, bg = palette.get(tone, palette["muted"])
         self.status_pill.configure(fg=fg, bg=bg)
@@ -2548,8 +2835,8 @@ class HandPilotApp:
         window = tk.Toplevel(self.root)
         self._advanced_window = window
         window.title("HandPilot 高级设置")
-        window.geometry("720x640")
-        window.minsize(640, 560)
+        window.geometry("780x680")
+        window.minsize(700, 600)
         window.resizable(True, True)
         window.configure(bg=COLORS["bg"])
         window.transient(self.root)
@@ -2560,24 +2847,23 @@ class HandPilotApp:
             pass
 
         header = tk.Frame(window, bg=COLORS["bg"])
-        header.pack(fill="x", padx=26, pady=(22, 12))
+        header.pack(fill="x", padx=28, pady=(22, 14))
         tk.Label(
             header,
             text="高级设置",
-            font=(FONT_UI, 17, "bold"),
+            font=(FONT_UI, 18, "bold"),
             bg=COLORS["bg"],
             fg=COLORS["text"],
         ).pack(anchor="w")
         tk.Label(
             header,
-            text="按场景开启动作，并精细调整识别算法。修改会即时预览。",
+            text="按使用习惯开启动作，再精细调整识别参数。修改会即时预览。",
             font=(FONT_UI, 9),
             bg=COLORS["bg"],
             fg=COLORS["muted"],
         ).pack(anchor="w", pady=(4, 0))
 
         notebook = ttk.Notebook(window, style="HandPilot.TNotebook")
-        notebook.pack(fill="both", expand=True, padx=24, pady=(0, 10))
         behavior_tab = tk.Frame(notebook, bg=COLORS["bg"])
         tuning_tab = tk.Frame(notebook, bg=COLORS["bg"])
         notebook.add(behavior_tab, text="手势与行为")
@@ -2635,11 +2921,9 @@ class HandPilotApp:
             behavior_card,
             text=(
                 "快捷键\n"
-                "Ctrl+Alt+Space  随时开始 / 停止\n"
-                "Ctrl+Alt+D  桌面 / 返回\n"
-                "Ctrl+Enter  主窗口内开始 / 停止\n"
-                "Ctrl+S      保存设置\n"
-                "Ctrl+,       打开控制设置"
+                "Ctrl+Alt+Space  开始 / 停止\n"
+                "Ctrl+Alt+D      桌面 / 返回\n"
+                "Ctrl+S  保存   ·   Ctrl+,  设置"
             ),
             justify="left",
             font=(FONT_MONO, 8),
@@ -2677,10 +2961,16 @@ class HandPilotApp:
             ),
         ).grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=4)
 
-        actions = tk.Frame(window, bg=COLORS["panel"])
-        actions.pack(fill="x")
+        actions = tk.Frame(
+            window,
+            bg=COLORS["panel"],
+            highlightthickness=1,
+            highlightbackground=COLORS["line_soft"],
+        )
+        actions.pack(fill="x", side="bottom")
         action_inner = tk.Frame(actions, bg=COLORS["panel"])
-        action_inner.pack(fill="x", padx=24, pady=14)
+        action_inner.pack(fill="x", padx=26, pady=14)
+        notebook.pack(fill="both", expand=True, padx=26, pady=(0, 12))
 
         def restore_defaults() -> None:
             for key, variable in self.advanced_vars.items():
@@ -2785,15 +3075,16 @@ class HandPilotApp:
             parent,
             bg=COLORS["card"],
             highlightthickness=1,
-            highlightbackground=COLORS["line"],
+            highlightbackground=COLORS["line_soft"],
         )
+        tk.Frame(card, bg=COLORS["accent_dark"], height=3).pack(fill="x")
         tk.Label(
             card,
             text=title,
             font=(FONT_UI, 11, "bold"),
             bg=COLORS["card"],
             fg=COLORS["text"],
-        ).pack(anchor="w", padx=18, pady=(16, 3))
+        ).pack(anchor="w", padx=18, pady=(14, 3))
         tk.Label(
             card,
             text=description,
@@ -2815,16 +3106,22 @@ class HandPilotApp:
             parent,
             bg=COLORS["card"],
             highlightthickness=1,
-            highlightbackground=COLORS["line"],
+            highlightbackground=COLORS["line_soft"],
         )
         card.grid_columnconfigure(0, weight=1)
+        tk.Frame(card, bg=COLORS["accent_dark"], height=3).grid(
+            row=0,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+        )
         tk.Label(
             card,
             text=title,
             font=(FONT_UI, 11, "bold"),
             bg=COLORS["card"],
             fg=COLORS["text"],
-        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=18, pady=(16, 10))
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=18, pady=(14, 10))
         for row, (label, key) in enumerate(fields, start=1):
             tk.Label(
                 card,
@@ -2832,7 +3129,7 @@ class HandPilotApp:
                 font=(FONT_UI, 9),
                 bg=COLORS["card"],
                 fg=COLORS["text"],
-            ).grid(row=row, column=0, sticky="w", padx=(18, 8), pady=8)
+            ).grid(row=row + 1, column=0, sticky="w", padx=(18, 8), pady=8)
             entry = tk.Entry(
                 card,
                 textvariable=self.advanced_vars[key],
@@ -2849,7 +3146,7 @@ class HandPilotApp:
                 highlightbackground=COLORS["card_alt"],
                 highlightcolor=COLORS["focus"],
             )
-            entry.grid(row=row, column=1, sticky="e", padx=(8, 18), pady=7, ipady=6)
+            entry.grid(row=row + 1, column=1, sticky="e", padx=(8, 18), pady=7, ipady=6)
         return card
 
     def open_data_folder(self) -> None:
@@ -2962,6 +3259,14 @@ class HandPilotApp:
         self.root.update()
         if self._ui_smoke_page == "quick":
             self.show_quick_settings()
+        elif self._ui_smoke_page == "settings" and self._settings_canvas:
+            self._settings_canvas.update_idletasks()
+            scroll_region = self._settings_canvas.bbox("all")
+            anchor = self._pet_settings_anchor
+            if scroll_region and anchor is not None:
+                target_y = max(0, anchor.winfo_y() - 58)
+                content_height = max(1, scroll_region[3] - scroll_region[1])
+                self._settings_canvas.yview_moveto(target_y / content_height)
         elif self._ui_smoke_page == "advanced":
             self.show_advanced()
         elif self._ui_smoke_page == "calibration":
@@ -3015,6 +3320,12 @@ def run_self_test(output: str | None) -> int:
         "mediapipe": getattr(mp, "__version__", "unknown"),
         "model_exists": Path(resource_path("hand_landmarker.task")).exists(),
         "icon_exists": Path(resource_path("handpilot.ico")).exists(),
+        "pet_manifest_exists": Path(
+            resource_path("mobi_pet_assets/animation-manifest.json")
+        ).exists(),
+        "pet_spritesheet_exists": Path(
+            resource_path("mobi_pet_assets/mobi-spritesheet.webp")
+        ).exists(),
         "config_path": str(config_path()),
         "log_path": str(log_path()),
         "defaults_valid": (
@@ -3028,6 +3339,7 @@ def run_self_test(output: str | None) -> int:
             and 45.0 <= DEFAULT_CONFIG["desktop_swipe_distance_px"] <= 160.0
             and isinstance(DEFAULT_CONFIG["command_hud_enabled"], bool)
             and isinstance(DEFAULT_CONFIG["command_hud_always"], bool)
+            and isinstance(DEFAULT_CONFIG["pet_click_through"], bool)
             and isinstance(DEFAULT_CONFIG["lift_profile"], dict)
             and DEFAULT_CONFIG["tuning_profile"] >= 15
             and 0 < DEFAULT_CONFIG["smoothing"] < 1
@@ -3037,7 +3349,13 @@ def run_self_test(output: str | None) -> int:
         ),
         "status": "ok",
     }
-    if not result["model_exists"] or not result["icon_exists"] or not result["defaults_valid"]:
+    if (
+        not result["model_exists"]
+        or not result["icon_exists"]
+        or not result["pet_manifest_exists"]
+        or not result["pet_spritesheet_exists"]
+        or not result["defaults_valid"]
+    ):
         result["status"] = "failed"
     text = json.dumps(result, ensure_ascii=False, indent=2)
     if output:
@@ -3058,7 +3376,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ui-smoke-compact", action="store_true")
     parser.add_argument(
         "--ui-smoke-page",
-        choices=("main", "quick", "advanced", "calibration", "hud"),
+        choices=("main", "settings", "quick", "advanced", "calibration", "hud"),
         default="main",
     )
     return parser.parse_args()

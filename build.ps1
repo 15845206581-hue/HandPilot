@@ -11,9 +11,9 @@ $python = Join-Path $venv 'Scripts\python.exe'
 $dist = Join-Path $project 'dist'
 $build = Join-Path $project 'build'
 $releaseRoot = Join-Path $project 'release'
-$packageName = 'HandPilot_v2.1'
+$packageName = 'HandPilot_v2.5'
 $packageRoot = Join-Path $releaseRoot $packageName
-$zipPath = Join-Path $releaseRoot 'HandPilot_v2.1_Portable.zip'
+$zipPath = Join-Path $releaseRoot 'HandPilot_v2.5_Portable.zip'
 
 function Assert-UnderProject([string]$Path) {
     $resolved = [System.IO.Path]::GetFullPath($Path)
@@ -72,10 +72,12 @@ foreach ($path in @($dist, $build, $packageRoot, $zipPath)) {
     --add-data "$(Join-Path $src 'hand_landmarker.task');." `
     --add-data "$(Join-Path $src 'handpilot.png');." `
     --add-data "$(Join-Path $src 'handpilot.ico');." `
+    --add-data "$(Join-Path $src 'mobi_pet_assets');mobi_pet_assets" `
     --collect-all mediapipe `
     --collect-all cv2 `
     --collect-all pystray `
     --hidden-import PIL.ImageTk `
+    --hidden-import PIL.WebPImagePlugin `
     --exclude-module scipy `
     --exclude-module pandas `
     --exclude-module tensorflow `
@@ -99,7 +101,7 @@ Copy-Item -LiteralPath (Join-Path $project 'README.md') -Destination $packageRoo
 Copy-Item -LiteralPath (Join-Path $project 'LICENSE') -Destination $packageRoot -Force
 
 $buildInfo = @"
-HandPilot v2.1.0
+HandPilot v2.5.0
 Built: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
 Python: $(& $python --version 2>&1)
 Architecture: $env:PROCESSOR_ARCHITECTURE

@@ -207,6 +207,7 @@ class ConfigMigrationTests(unittest.TestCase):
         )
         self.assertTrue(config["command_hud_enabled"])
         self.assertFalse(config["command_hud_always"])
+        self.assertTrue(config["pet_click_through"])
 
     def test_v1_11_profile_replaces_fist_desktop_with_swipe_and_hud(self) -> None:
         old = {
@@ -227,6 +228,7 @@ class ConfigMigrationTests(unittest.TestCase):
         )
         self.assertTrue(config["command_hud_enabled"])
         self.assertFalse(config["command_hud_always"])
+        self.assertTrue(config["pet_click_through"])
 
     def test_v1_12_profile_gains_wrist_rotation_sensitivity(self) -> None:
         old = {
